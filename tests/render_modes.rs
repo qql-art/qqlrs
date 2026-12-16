@@ -65,3 +65,16 @@ fn both_animation_modes_end_on_the_still_image() {
         }
     }
 }
+
+#[test]
+fn small_crop_below_the_old_fixed_point_limit() {
+    // QQL #5 at y = 9,000,000. Snapping y * 256 in i32 used to panic in
+    // debug builds and silently leave this crop entirely blank in release.
+    let seed = hex!("d4151a376367a140315ed1b4e945dbc4cdbab509fd985a3615c5ffff10e2630c");
+    let config = Config {
+        viewport: Some("0.000008x0.0000064+0.314+0.9".parse().unwrap()),
+        ..Default::default()
+    };
+    let data = draw(&seed, &ColorDb::from_bundle(), &config, 8_000_000, |_| {});
+    assert_eq!(data.canvas.get_data()[0], 0xff584332);
+}

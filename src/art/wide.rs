@@ -63,8 +63,8 @@ fn join(a: &mut [Point], b: &mut Vec<Point>, v: Point, n: Point, m: Point, r: f3
 // X and slope use 16 fractional bits. Y is in quarter pixels.
 #[derive(Clone, Copy)]
 struct Edge {
-    top: i32,
-    bottom: i32,
+    top: i64,
+    bottom: i64,
     x: i64,
     dx: i64,
     dy: i64,
@@ -79,7 +79,9 @@ fn ratio(a: i64, b: i64) -> i64 {
     }
 }
 fn edges(path: &[Point], out: &mut Vec<Edge>) {
-    let snap = |(x, y): Point| (((x * 256.) as i64) << 8, ((y * 256.) as i32 + 32) >> 6);
+    // A small viewport can be millions of pixels down the virtual canvas.
+    // Keep global coordinates wide through snapping and quarter-row stepping.
+    let snap = |(x, y): Point| (((x * 256.) as i64) << 8, ((y * 256.) as i64 + 32) >> 6);
     let mut last = snap(*path.last().unwrap());
     for &p in path {
         let next = snap(p);
@@ -93,7 +95,7 @@ fn edges(path: &[Point], out: &mut Vec<Edge>) {
             continue;
         }
         let run = (end - x) >> 10;
-        let rise = i64::from(bottom - top) * 16;
+        let rise = (bottom - top) * 16;
         let dx = ratio(run, rise);
         let dy = if dx == 0 {
             i32::MAX as i64
@@ -308,8 +310,8 @@ impl Rasterizer {
         // the mask threshold must agree in every chunk.
         let mut l = i64::MAX;
         let mut r = i64::MIN;
-        let top = clip.y.start.saturating_mul(4);
-        let bottom = clip.y.end.saturating_mul(4);
+        let top = i64::from(clip.y.start) * 4;
+        let bottom = i64::from(clip.y.end) * 4;
         let mut first = top;
         let mut outside = false;
         for edge in all.iter() {
@@ -351,7 +353,7 @@ impl Rasterizer {
         let active = &mut self.active;
         active.clear();
         let mut pending = all.as_slice();
-        while (y >> 2) < clip.y.end && (!pending.is_empty() || !active.is_empty()) {
+        while y < bottom && (!pending.is_empty() || !active.is_empty()) {
             while pending.first().is_some_and(|e| e.top == y) {
                 active.push(pending[0]);
                 pending = &pending[1..]
@@ -379,14 +381,14 @@ impl Rasterizer {
                 winding += e.winding;
                 // Keep advancing above the clip. Rounding each partial step is
                 // observable even when the first visible pixel is much later.
-                if winding == 0 && (y >> 2) >= clip.y.start {
+                if winding == 0 && y >= top {
                     row.span(start.unwrap(), *e, shift)
                 }
                 e.x += e.dx >> shift;
             }
             active.retain(|e| e.bottom > next);
             if next % 4 == 0 || active.is_empty() && pending.is_empty() {
-                row.flush(y >> 2, mask, &mut emit);
+                row.flush((y >> 2) as i32, mask, &mut emit);
             }
             y = next;
         }

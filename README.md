@@ -53,7 +53,10 @@ for the additional notice and redistribution terms.
 ## Getting started
 
 This project uses the standard [Rust][] toolchain. You will need Rust 1.70.0 or
-newer. To build:
+newer. On Debian or Ubuntu, install the native build dependencies with
+`sudo apt-get install pkg-config libfontconfig1-dev` before building.
+
+Run the tests and build the CLI with these commands.
 
 ```shell
 $ cargo test --release

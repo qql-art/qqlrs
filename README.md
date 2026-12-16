@@ -25,7 +25,7 @@ notable characteristics:
     tweak it yourself. (Just don't suggest that outputs from a tweaked
     algorithm are "official" QQLs, please.)
 
-As a quick, imperfect performance comparison, rendering some QQLs at
+The following timings were measured with the 0.1.0 renderer, rendering some QQLs at
 9600×12000px on my laptop, across the original JavaScript renderer, this
 implementation in sequential mode, and this implementation in parallel
 mode (`--chunks 2x4`):
@@ -52,10 +52,12 @@ The QQL project and the original art algorithm were created by Tyler Hobbs and
 Dandelion Indigo Lee. This implementation was written by @wchargin.
 
 This repository is dual-licensed under Apache 2.0 and MIT terms.
+The rasterizer includes code adapted from Skia. See [LICENSE-SKIA](LICENSE-SKIA)
+for the additional notice and redistribution terms.
 
 ## Getting started
 
-This project uses the standard [Rust][] toolchain. You will need Rust 1.67.0 or
+This project uses the standard [Rust][] toolchain. You will need Rust 1.70.0 or
 newer. To build:
 
 ```shell
@@ -347,16 +349,24 @@ and there are some known deviations.
 
 ### Canvas details
 
-Both this implementation and the original use the `stroke` primitive on their
-respective canvas APIs to do all the actual painting. The implementations
-should emit "semantically the same" strokes, but the underlying canvas APIs may
-rasterize those strokes slightly differently. For example, you may see
-differences in antialiasing.
+Starting with qqlrs 0.2.0, the default renderer follows the original p5.js
+color rounding and ring spacing and approximates Chrome CPU Canvas2D stroke
+coverage in Rust. Rendering requires no browser. The seed format, random
+number generator and layout algorithm are unchanged. Existing seeds can
+produce different pixels compared with qqlrs 0.1.0.
 
-This purely affects painting, not layout, so should never change the overall
-appearance of a QQL. These kinds of differences tend to be visible only at very
-high resolutions (say, 10k pixels wide at 100% zoom) and when directly
-comparing the outputs of the two implementations.
+The [compatibility suite](compatibility/README.md) compares 348 minted QQLs
+at 800 × 1000. In the reference environment, 237 match JavaScript pixel for
+pixel. Antialiasing can vary with resolution, browser and platform.
+
+To reproduce the previous renderer, install the last 0.1.0 commit separately.
+There was no release tag for that version.
+
+```sh
+cargo install --locked --git https://github.com/qql-art/qqlrs \
+  --rev 8648a907b03367f37aade95902dbb7eca3a7208a \
+  --root "$HOME/.qqlrs/0.1.0" --bin qql-cli
+```
 
 ### Implementation-defined transcendentals
 

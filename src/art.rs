@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use raqote::{DrawOptions, DrawTarget, PathBuilder, SolidSource, Source, StrokeStyle};
+use raqote::{DrawOptions, DrawTarget, SolidSource, Source};
 
 use super::color::{ColorDb, ColorKey, ColorSpec};
 use super::config::{Animation, Config, FractionalViewport};
@@ -11,6 +11,8 @@ use super::sectors::{Collider, Sectors};
 use super::traits::*;
 
 mod colors_used;
+mod hairline;
+mod wide;
 pub use colors_used::ColorsUsed;
 
 // Use a constant width and height for all of our calculations to avoid
@@ -858,10 +860,11 @@ pub struct Rgb(pub f64, pub f64, pub f64);
 
 impl Rgb {
     pub fn to_solid_source(self) -> SolidSource {
+        let channel = |x: f64| x.round() as u8;
         SolidSource {
-            r: self.0 as u8,
-            g: self.1 as u8,
-            b: self.2 as u8,
+            r: channel(self.0),
+            g: channel(self.1),
+            b: channel(self.2),
             a: 255,
         }
     }
@@ -1113,7 +1116,8 @@ struct PaintCtx<PM: PaintMode> {
     viewport: VirtualViewport,
     /// Ratio mapping from "virtual space" (used for layout) to "raster space" (actual pixels on
     /// the output `DrawTarget`).
-    scale_ratio: f32,
+    scale_ratio: f64,
+    frame: hairline::Frame,
 }
 
 /// A viewport/crop specification in virtual canvas space, where the horizontal axis ranges from
@@ -1158,13 +1162,19 @@ impl<PM: PaintMode> PaintCtx<PM> {
         let dt = PM::new_draw_target(w, h);
 
         let min_circle_steps = f64::max(8.0, config.min_circle_steps.unwrap_or(0) as f64);
-        let scale_ratio = (canvas_width as f64 / VIRTUAL_W) as f32;
+        let scale_ratio = canvas_width as f64 / VIRTUAL_W;
 
         Self {
             maybe_draw_target: dt,
             min_circle_steps,
-            viewport: virtual_vp,
             scale_ratio,
+            frame: hairline::Frame {
+                width: canvas_width,
+                height: (i64::from(canvas_width) * 5 / 4) as i32,
+                left: (virtual_vp.left * scale_ratio).round() as i32,
+                top: (virtual_vp.top * scale_ratio).round() as i32,
+            },
+            viewport: virtual_vp,
         }
     }
 
@@ -1617,7 +1627,7 @@ fn draw_messy_circle<PM: PaintMode>(
     pctx: &mut PaintCtx<PM>,
     rng: &mut Rng,
 ) {
-    let source = color.to_rgb().to_source();
+    let source = color.to_rgb().to_solid_source();
 
     let num_rounds_divisor = if thickness > w(0.02) {
         rescale(thickness, (w(0.02), w(0.04)), (w(0.00021), w(0.00022)))
@@ -1628,10 +1638,12 @@ fn draw_messy_circle<PM: PaintMode>(
     } else {
         rescale(thickness, (0.0, w(0.006)), (w(0.00016), w(0.00012)))
     };
-    let num_rounds = f64::ceil((thickness / num_rounds_divisor).max(1.0)) as usize;
+    let num_rounds = (thickness / num_rounds_divisor).max(1.0);
 
-    for i in 0..num_rounds {
-        let r = rescale(i as f64, (0.0, num_rounds as f64), (r, r - thickness));
+    // JS uses the fractional count as its interpolation denominator, even
+    // though the loop still consumes ceil(num_rounds) sets of random draws.
+    for i in 0..num_rounds.ceil() as usize {
+        let r = rescale(i as f64, (0.0, num_rounds), (r, r - thickness));
         let variance_ratio =
             variance_adjust * rescale(thickness, (w(0.001), w(0.04)), (0.08, 0.03));
         let mut position_variance = variance_adjust * w(0.0015).min(thickness * variance_ratio);
@@ -1670,7 +1682,7 @@ fn draw_clean_circle<PM: PaintMode>(
     r: f64,
     thickness: f64,
     eccentricity: f64,
-    source: &Source,
+    source: &SolidSource,
     pctx: &mut PaintCtx<PM>,
     rng: &mut Rng,
 ) {
@@ -1686,13 +1698,15 @@ fn draw_clean_circle<PM: PaintMode>(
     rng.rnd();
 
     if let Some(dt) = PM::as_draw_target(&mut pctx.maybe_draw_target) {
-        if x + (rx + stroke_weight / 2.0) < pctx.viewport.left
-            || x - (rx + stroke_weight / 2.0) > pctx.viewport.right
-            || y + (ry + stroke_weight / 2.0) < pctx.viewport.top
-            || y - (ry + stroke_weight / 2.0) > pctx.viewport.bottom
+        let weight = (stroke_weight * pctx.scale_ratio) as f32;
+        let pad = (2.0 + weight as f64 * 0.5) / pctx.scale_ratio;
+        if x + (rx + pad) < pctx.viewport.left
+            || x - (rx + pad) > pctx.viewport.right
+            || y + (ry + pad) < pctx.viewport.top
+            || y - (ry + pad) > pctx.viewport.bottom
         {
             // Circle is entirely outside viewport; skip painting it. There are no more stateful RNG
-            // calls past this point, so we can bail entirely, skipping `dt.stroke` (vast majority of
+            // calls past this point, so we can bail entirely, skipping rasterization (vast majority of
             // time spent) and also the trigonometric functions (not nearly as expensive but do show up
             // on the profile).
             return;
@@ -1701,30 +1715,24 @@ fn draw_clean_circle<PM: PaintMode>(
         let num_steps = (r * pi(2.0) / w(0.0005)).max(pctx.min_circle_steps);
         let step = pi(2.0) / num_steps;
 
-        let mut pb = PathBuilder::new();
-        let mut theta = 0.0;
-        while theta < pi(2.0) {
-            let x = (x - pctx.viewport.left + rx * theta.cos()) as f32 * pctx.scale_ratio;
-            let y = (y - pctx.viewport.top + ry * theta.sin()) as f32 * pctx.scale_ratio;
-            if theta == 0.0 {
-                pb.move_to(x, y);
-            } else {
-                pb.line_to(x, y);
+        let vertex = |t: f64| {
+            let scale = |v: f64| (v * pctx.scale_ratio) as f32;
+            (scale(x + rx * t.cos()), scale(y + ry * t.sin()))
+        };
+        if weight <= 1.0 {
+            hairline::ring(dt, pctx.frame, source, weight, step, vertex);
+        } else {
+            let mut points = Vec::with_capacity(num_steps.ceil() as usize);
+            let mut theta = 0.0;
+            while theta < pi(2.0) {
+                points.push(vertex(theta));
+                theta += step;
             }
-            theta += step;
+            let mut pen = hairline::Pen::new(dt, pctx.frame, source, 1.0);
+            wide::coverage(&points, weight, |x, y, alpha| {
+                pen.blend(x, y, u32::from(alpha), true)
+            });
         }
-        pb.close();
-        let path = pb.finish();
-
-        dt.stroke(
-            &path,
-            source,
-            &StrokeStyle {
-                width: stroke_weight as f32 * pctx.scale_ratio,
-                ..StrokeStyle::default()
-            },
-            &DrawOptions::new(),
-        );
     }
 }
 

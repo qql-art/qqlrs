@@ -8,6 +8,7 @@ use clap::Parser;
 use qql::config::Animation;
 
 #[derive(Parser)]
+#[command(version)]
 struct Opts {
     seed: Seed,
 

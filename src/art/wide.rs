@@ -2,6 +2,8 @@
 // SkStrokerPriv, SkAnalyticEdge and SkScan_AAAPath). See LICENSE-SKIA.
 // Copyright 2006, 2008, 2016 The Android Open Source Project
 // Copyright (c) 2011 Google Inc. All rights reserved.
+use std::ops::Range;
+
 type Point = (f32, f32);
 const ONE: i64 = 65536;
 
@@ -16,12 +18,12 @@ fn scaled(p: Point, r: f32) -> Point {
 
 // QQL walks ellipses clockwise. The outer join is a miter. The inner
 // contour goes through the vertex on sharp turns to prevent gaps.
-fn outlines(points: &[Point], radius: f32) -> (Vec<Point>, Vec<Point>) {
+fn outlines(points: &[Point], radius: f32, outer: &mut Vec<Point>, inner: &mut Vec<Point>) {
+    outer.clear();
+    inner.clear();
     if points.len() < 3 {
-        return (vec![], vec![]);
+        return;
     }
-    let mut outer = Vec::with_capacity(points.len() + 1);
-    let mut inner = Vec::with_capacity(points.len() + 1);
     let mut prev = points[0];
     let mut normals = None;
     for &p in points.iter().skip(1).chain(points.first()) {
@@ -31,7 +33,7 @@ fn outlines(points: &[Point], radius: f32) -> (Vec<Point>, Vec<Point>) {
         }
         let n = scaled(d, 1.);
         if let Some((_, last)) = normals {
-            join(&mut outer, &mut inner, prev, last, n, radius);
+            join(outer, inner, prev, last, n, radius);
         } else {
             normals = Some((n, n));
             outer.push(offset(prev, n, radius));
@@ -43,10 +45,9 @@ fn outlines(points: &[Point], radius: f32) -> (Vec<Point>, Vec<Point>) {
         prev = p;
     }
     if let Some((first, last)) = normals {
-        join(&mut outer, &mut inner, prev, last, first, radius)
+        join(outer, inner, prev, last, first, radius)
     }
     inner.reverse();
-    (outer, inner)
 }
 fn join(a: &mut [Point], b: &mut Vec<Point>, v: Point, n: Point, m: Point, r: f32) {
     let dot = n.0 * m.0 + n.1 * m.1;
@@ -171,124 +172,224 @@ fn outside(lo: i64, hi: i64, dy: i64, full: i64, overlap: bool) -> i64 {
     }
     ((((hi - ONE) * dy >> 16) + (dy >> 1)) >> 8).clamp(0, full)
 }
-fn span(line: &mut [u8], base: i64, left: Edge, right: Edge, shift: u32) {
-    let (mut l, mut r) = (left.x, right.x);
-    let mut ll = l + (left.dx >> shift);
-    let mut rr = r + (right.dx >> shift);
-    if ll > rr {
-        ll = (l.max(rr) + r.min(ll)) / 2;
-        rr = ll
-    }
-    if l == r && ll == rr {
-        return;
-    }
-    if l > ll {
-        std::mem::swap(&mut l, &mut ll)
-    }
-    if r > rr {
-        std::mem::swap(&mut r, &mut rr)
-    }
-    let full = (256 >> shift).min(255);
-    let overlap = ceil(ll) > r >> 16;
-    for col in (l >> 16).max(base)..ceil(rr).min(base + line.len() as i64) {
-        let x = col * ONE;
-        let alpha = if l >> 16 == ceil(rr) - 1 {
-            let v = (r + rr - l - ll) >> 9;
-            if full == 255 {
-                v
-            } else {
-                v * full >> 8
-            }
-        } else {
-            full - outside(l - x, ll - x, left.dy, full, overlap)
-                - outside(x + ONE - rr, x + ONE - r, right.dy, full, overlap)
-        };
-        let slot = &mut line[(col - base) as usize];
-        *slot = slot.saturating_add(alpha.clamp(0, 255) as u8);
-    }
+// Quarter-row spans can overlap. Accumulate first, then composite each pixel
+// once. Keeping a range on each side of the ring skips the transparent hole.
+// A span crossing the midpoint belongs to the left range in its entirety.
+struct Row<'a> {
+    line: &'a mut [u8],
+    base: i64,
+    touched: [Range<usize>; 2],
 }
-pub(super) fn coverage(points: &[Point], width: f32, mut emit: impl FnMut(i32, i32, u8)) {
-    let (a, b) = outlines(points, width * 0.5);
-    if a.is_empty() {
-        return;
+impl Row<'_> {
+    fn span(&mut self, left: Edge, right: Edge, shift: u32) {
+        let base = self.base;
+        let line = &mut self.line;
+        let (mut l, mut r) = (left.x, right.x);
+        let mut ll = l + (left.dx >> shift);
+        let mut rr = r + (right.dx >> shift);
+        if ll > rr {
+            ll = (l.max(rr) + r.min(ll)) / 2;
+            rr = ll
+        }
+        if l == r && ll == rr {
+            return;
+        }
+        if l > ll {
+            std::mem::swap(&mut l, &mut ll)
+        }
+        if r > rr {
+            std::mem::swap(&mut r, &mut rr)
+        }
+        let full = (256 >> shift).min(255);
+        let overlap = ceil(ll) > r >> 16;
+        let from = (l >> 16).max(base);
+        let to = ceil(rr).min(base + line.len() as i64);
+        if from >= to {
+            return;
+        }
+        let lo = (from - base) as usize;
+        let hi = (to - base) as usize;
+        let range = &mut self.touched[usize::from(lo >= line.len() / 2)];
+        range.start = range.start.min(lo);
+        range.end = range.end.max(hi);
+        for (col, slot) in (from..to).zip(&mut line[lo..hi]) {
+            let x = col * ONE;
+            // Both sloped edges are outside this pixel for the whole step.
+            let alpha = if ll <= x && x + ONE <= r {
+                full
+            } else if l >> 16 == ceil(rr) - 1 {
+                let v = (r + rr - l - ll) >> 9;
+                if full == 255 {
+                    v
+                } else {
+                    v * full >> 8
+                }
+            } else {
+                full - outside(l - x, ll - x, left.dy, full, overlap)
+                    - outside(x + ONE - rr, x + ONE - r, right.dy, full, overlap)
+            };
+            *slot = slot.saturating_add(alpha.clamp(0, 255) as u8);
+        }
     }
-    // Small paths use a byte mask. Larger paths use runs that snap coverage
-    // near transparent or opaque to the endpoint before compositing.
-    let mut xmin = f32::INFINITY;
-    let mut xmax = f32::NEG_INFINITY;
-    let mut ymin = f32::INFINITY;
-    let mut ymax = f32::NEG_INFINITY;
-    for &(x, y) in a.iter().chain(&b) {
-        xmin = xmin.min(x);
-        xmax = xmax.max(x);
-        ymin = ymin.min(y);
-        ymax = ymax.max(y);
-    }
-    let width = (xmax.ceil() - xmin.floor()) as i64;
-    let height = (ymax.ceil() - ymin.floor()) as i64;
-    let mask = width <= 32 && ((width + 3) & !3) * height <= 1024;
-    let mut all = Vec::with_capacity(a.len() + b.len());
-    edges(&a, &mut all);
-    edges(&b, &mut all);
-    if all.is_empty() {
-        return;
-    }
-    all.sort_by_key(|e| (e.top, e.x, e.dx));
-    let mut y = all[0].top;
-    let l = all.iter().map(|e| e.x >> 16).min().unwrap() - 2;
-    let r = all.iter().map(|e| ceil(e.x)).max().unwrap() + 2;
-    let mut buf = vec![0u8; (r - l) as usize];
-    let mut active = Vec::<Edge>::new();
-    let mut pending = all.as_slice();
-    while !pending.is_empty() || !active.is_empty() {
-        while pending.first().is_some_and(|e| e.top == y) {
-            active.push(pending[0]);
-            pending = &pending[1..]
-        }
-        active.sort_by_key(|e| (e.x, e.dx));
-        let mut next = (y | 3) + 1;
-        if let Some(e) = pending.first() {
-            next = next.min(e.top)
-        }
-        for e in &active {
-            next = next.min(e.bottom)
-        }
-        if next - y == 3 {
-            next = y + 1
-        }
-        // Each step integrates a whole, half or quarter pixel of height.
-        let shift = 2 - (next - y).trailing_zeros();
-        // Fill using nonzero winding. The reversed inner contour opens the hole.
-        let mut winding = 0;
-        let mut start = None;
-        for e in &mut active {
-            if winding == 0 {
-                start = Some(*e)
-            }
-            winding += e.winding;
-            if winding == 0 {
-                span(&mut buf, l, start.unwrap(), *e, shift)
-            }
-            e.x += e.dx >> shift;
-        }
-        active.retain(|e| e.bottom > next);
-        if next % 4 == 0 || active.is_empty() && pending.is_empty() {
-            for (i, alpha) in buf.iter_mut().enumerate() {
-                let mut v = *alpha;
+
+    fn flush(&mut self, y: i32, mask: bool, emit: &mut impl FnMut(i32, i32, u8)) {
+        // Avoid visiting the same pixel twice if the ranges meet near a pole.
+        self.touched[1].start = self.touched[1].start.max(self.touched[0].end);
+        for range in &mut self.touched {
+            for i in range.clone() {
+                let mut v = std::mem::take(&mut self.line[i]);
                 if !mask {
                     if v < 8 {
-                        v = 0
-                    } else if v > 247 {
-                        v = 255
+                        continue;
+                    }
+                    if v > 247 {
+                        v = 255;
                     }
                 }
                 if v > 0 {
-                    emit(l as i32 + i as i32, y >> 2, v)
+                    emit(self.base as i32 + i as i32, y, v);
                 }
-                *alpha = 0;
+            }
+            *range = self.line.len()..0;
+        }
+    }
+}
+
+pub(super) struct Clip {
+    pub x: Range<i32>,
+    pub y: Range<i32>,
+}
+
+// Scratch storage belongs to one chunk and is reused for every stroke.
+#[derive(Default)]
+pub(super) struct Rasterizer {
+    pub points: Vec<Point>,
+    outer: Vec<Point>,
+    inner: Vec<Point>,
+    edges: Vec<Edge>,
+    active: Vec<Edge>,
+    line: Vec<u8>,
+}
+
+impl Rasterizer {
+    pub(super) fn coverage(&mut self, width: f32, clip: Clip, mut emit: impl FnMut(i32, i32, u8)) {
+        let (a, b) = (&mut self.outer, &mut self.inner);
+        outlines(&self.points, width * 0.5, a, b);
+        if a.is_empty() {
+            return;
+        }
+        // Small paths use a byte mask. Larger paths use runs that snap coverage
+        // near transparent or opaque to the endpoint before compositing.
+        let mut xmin = f32::INFINITY;
+        let mut xmax = f32::NEG_INFINITY;
+        let mut ymin = f32::INFINITY;
+        let mut ymax = f32::NEG_INFINITY;
+        for &(x, y) in a.iter().chain(b.iter()) {
+            xmin = xmin.min(x);
+            xmax = xmax.max(x);
+            ymin = ymin.min(y);
+            ymax = ymax.max(y);
+            // A wider path can never use the small mask.
+            if xmax.ceil() - xmin.floor() > 32.0 {
+                break;
             }
         }
-        y = next;
+        let width = (xmax.ceil() - xmin.floor()) as i64;
+        let height = (ymax.ceil() - ymin.floor()) as i64;
+        let mask = width <= 32 && ((width + 3) & !3) * height <= 1024;
+        let all = &mut self.edges;
+        all.clear();
+        edges(a, all);
+        edges(b, all);
+        if all.is_empty() {
+            return;
+        }
+        // Measure the original contour before culling edges. X bounds and
+        // the mask threshold must agree in every chunk.
+        let mut l = i64::MAX;
+        let mut r = i64::MIN;
+        let top = clip.y.start.saturating_mul(4);
+        let bottom = clip.y.end.saturating_mul(4);
+        let mut first = top;
+        let mut outside = false;
+        for edge in all.iter() {
+            l = l.min(edge.x);
+            r = r.max(edge.x);
+            if edge.bottom > top {
+                first = first.min(edge.top);
+            }
+            outside |= edge.bottom <= top || edge.top >= bottom;
+        }
+        let l = (l >> 16) - 2;
+        let r = ceil(r) + 2;
+        let l = l.max(i64::from(clip.x.start));
+        let r = r.min(i64::from(clip.x.end));
+        if r <= l {
+            return;
+        }
+        if outside {
+            // An edge crossing the top must advance from its original Y.
+            // Keep every intervening endpoint because each one can split
+            // that advance into differently rounded quarter-pixel steps.
+            all.retain(|e| e.bottom > first && e.top < bottom);
+            if all.is_empty() {
+                return;
+            }
+        }
+        // Sort ties by X and slope just once when they enter the active list.
+        all.sort_by_key(|e| e.top);
+        let mut y = all[0].top;
+        let len = (r - l) as usize;
+        if self.line.len() < len {
+            self.line.resize(len, 0);
+        }
+        let mut row = Row {
+            line: &mut self.line[..len],
+            base: l,
+            touched: [len..0, len..0],
+        };
+        let active = &mut self.active;
+        active.clear();
+        let mut pending = all.as_slice();
+        while (y >> 2) < clip.y.end && (!pending.is_empty() || !active.is_empty()) {
+            while pending.first().is_some_and(|e| e.top == y) {
+                active.push(pending[0]);
+                pending = &pending[1..]
+            }
+            active.sort_by_key(|e| (e.x, e.dx));
+            let mut next = (y | 3) + 1;
+            if let Some(e) = pending.first() {
+                next = next.min(e.top)
+            }
+            for e in active.iter() {
+                next = next.min(e.bottom)
+            }
+            if next - y == 3 {
+                next = y + 1
+            }
+            // Each step integrates a whole, half or quarter pixel of height.
+            let shift = 2 - (next - y).trailing_zeros();
+            // Fill using nonzero winding. The reversed inner contour opens the hole.
+            let mut winding = 0;
+            let mut start = None;
+            for e in active.iter_mut() {
+                if winding == 0 {
+                    start = Some(*e)
+                }
+                winding += e.winding;
+                // Keep advancing above the clip. Rounding each partial step is
+                // observable even when the first visible pixel is much later.
+                if winding == 0 && (y >> 2) >= clip.y.start {
+                    row.span(start.unwrap(), *e, shift)
+                }
+                e.x += e.dx >> shift;
+            }
+            active.retain(|e| e.bottom > next);
+            if next % 4 == 0 || active.is_empty() && pending.is_empty() {
+                row.flush(y >> 2, mask, &mut emit);
+            }
+            y = next;
+        }
     }
 }
 
@@ -296,6 +397,54 @@ pub(super) fn coverage(points: &[Point], width: f32, mut emit: impl FnMut(i32, i
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn tiled_coverage_matches_full_rows() {
+        let mut raster = Rasterizer::default();
+        for (radius, width) in [(120.7, 2.3), (4.1, 1.4), (50.6, 18.0), (2.3, 7.2)] {
+            raster.points = (0..173)
+                .map(|i| {
+                    let t = i as f64 * TAU / 173.;
+                    (
+                        (93.36 + radius * t.cos()) as f32,
+                        (118.19 + radius * 1.03 * t.sin()) as f32,
+                    )
+                })
+                .collect();
+            let mut whole = vec![0; 256 * 256];
+            raster.coverage(
+                width,
+                Clip {
+                    x: -200..400,
+                    y: -200..400,
+                },
+                |x, y, v| {
+                    if (0..256).contains(&x) && (0..256).contains(&y) {
+                        whole[(y * 256 + x) as usize] = v;
+                    }
+                },
+            );
+            let mut tiles = vec![0; 256 * 256];
+            for x in [0..13, 13..152, 152..256] {
+                for y in [0..52, 52..99, 99..256] {
+                    raster.coverage(
+                        width,
+                        Clip {
+                            x: x.clone(),
+                            y: y.clone(),
+                        },
+                        |i, j, v| {
+                            assert!(x.contains(&i) && y.contains(&j));
+                            let slot = &mut tiles[(j * 256 + i) as usize];
+                            assert_eq!(*slot, 0);
+                            *slot = v;
+                        },
+                    );
+                }
+            }
+            assert!(whole == tiles, "radius {radius}, width {width}");
+        }
+    }
 
     #[test]
     fn chrome_ellipse_coverage() {
@@ -325,12 +474,23 @@ mod tests {
             }
             let mut total = 0u32;
             let mut center = vec![];
-            coverage(&points, 1.274, |x, y, v| {
-                total += u32::from(v);
-                if y == 127 {
-                    center.push((x, v))
-                }
-            });
+            let mut raster = Rasterizer {
+                points,
+                ..Default::default()
+            };
+            raster.coverage(
+                1.274,
+                Clip {
+                    x: 0..256,
+                    y: 0..256,
+                },
+                |x, y, v| {
+                    total += u32::from(v);
+                    if y == 127 {
+                        center.push((x, v))
+                    }
+                },
+            );
             assert_eq!(center, row);
             assert_eq!(total, expected);
         }

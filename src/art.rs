@@ -1118,6 +1118,7 @@ struct PaintCtx<PM: PaintMode> {
     /// the output `DrawTarget`).
     scale_ratio: f64,
     frame: hairline::Frame,
+    raster: wide::Rasterizer,
 }
 
 /// A viewport/crop specification in virtual canvas space, where the horizontal axis ranges from
@@ -1168,6 +1169,7 @@ impl<PM: PaintMode> PaintCtx<PM> {
             maybe_draw_target: dt,
             min_circle_steps,
             scale_ratio,
+            raster: wide::Rasterizer::default(),
             frame: hairline::Frame {
                 width: canvas_width,
                 height: (i64::from(canvas_width) * 5 / 4) as i32,
@@ -1722,14 +1724,21 @@ fn draw_clean_circle<PM: PaintMode>(
         if weight <= 1.0 {
             hairline::ring(dt, pctx.frame, source, weight, step, vertex);
         } else {
-            let mut points = Vec::with_capacity(num_steps.ceil() as usize);
+            let points = &mut pctx.raster.points;
+            points.clear();
+            points.reserve(num_steps.ceil() as usize);
             let mut theta = 0.0;
             while theta < pi(2.0) {
                 points.push(vertex(theta));
                 theta += step;
             }
-            let mut pen = hairline::Pen::new(dt, pctx.frame, source, 1.0);
-            wide::coverage(&points, weight, |x, y, alpha| {
+            let frame = pctx.frame;
+            let clip = wide::Clip {
+                x: frame.left..frame.left + dt.width(),
+                y: frame.top..frame.top + dt.height(),
+            };
+            let mut pen = hairline::Pen::new(dt, frame, source, 1.0);
+            pctx.raster.coverage(weight, clip, |x, y, alpha| {
                 pen.blend(x, y, u32::from(alpha), true)
             });
         }

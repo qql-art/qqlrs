@@ -11,9 +11,9 @@ notable characteristics:
     should look the same in both implementations (see ["Fidelity
     expectations"][fidelity] for details).
 
--   **Performance:** Between a faster core (sequential) implementation
-    and support for **multicore rendering** of a single QQL, this
-    renderer often runs 4–8× faster than the original.
+-   **Performance:** Split a single print across multiple CPU cores with
+    `--chunks 2x4`. The [print benchmark](docs/print-benchmarks.md) compares
+    this mode with single-threaded Rust and the original JavaScript renderer.
 
 -   **Features:** This implementation has some additional knobs and dials, for
     speed, quality, flexibility, and fun. See ["Features"][features] below.
@@ -25,19 +25,14 @@ notable characteristics:
     tweak it yourself. (Just don't suggest that outputs from a tweaked
     algorithm are "official" QQLs, please.)
 
-The following timings were measured with the 0.1.0 renderer, rendering some QQLs at
-9600×12000px on my laptop, across the original JavaScript renderer, this
-implementation in sequential mode, and this implementation in parallel
-mode (`--chunks 2x4`):
+For example, these are render times in seconds at 9600 × 12000 pixels on
+an Apple M4 with 16 GB of memory, excluding PNG encoding.
 
-| Piece | Original | Sequential | Parallel | Speedup |
-|---|--:|--:|--:|--:|
-| [QQL #237][qql237] | 31.57s | 9.84s | 5.86s | **5.4× faster** |
-| [QQL #200][qql200] | 53.12s | 22.88s | 8.04s | **6.6× faster** |
-| [QQL #198][qql198] | 48.97s | 18.26s | 6.02s | **8.1× faster** |
-
-In addition to the speed improvements, this implementation tends to use
-about half as much RAM compared to the original.
+| Piece | JavaScript | qqlrs 0.2.0 | qqlrs 0.2.0 with `--chunks 2x4` |
+|---|---:|---:|---:|
+| [QQL #237][qql237] | 7.00 | 3.81 | 2.13 |
+| [QQL #200][qql200] | 11.13 | 7.77 | 2.43 |
+| [QQL #198][qql198] | 8.40 | 6.23 | 1.40 |
 
 [QQL]: https://qql.art
 [@wchargin]: https://wchargin.com
@@ -188,15 +183,11 @@ advantage of 8 threads. Each thread performs a viewport-restricted render of
 just its grid. Once all the threads are done, we assemble their results onto
 the final canvas.
 
-The main advantage is that each thread gets to skip over any circles that are
-entirely outside its grid cell. If there are many circles in the QQL that touch
-all the grid cells, then this will be less effective. However, even when few or
-no circles are able to be culled, we can still see significant speedups, which
-may be due to cache locality: each thread has a smaller amount of image data to
-work with. Even using a `2x1` chunk layout on [QQL #26][qql026], where every
-circle needs to be painted in every chunk, I still see a 1.3× speedup! For QQLs
-that *are* better suited due to having circles well distributed, speedups on
-the order of 2–3× are more common.
+Each thread skips circles outside its cell. For wider strokes that cross
+cell boundaries, the renderer keeps the original image coordinates for
+antialiasing and limits pixel work to the cell. It tracks the covered
+ranges of each row to skip the empty centers of large rings. The benefit
+depends on the size and distribution of rings in the image.
 
 Use the **`--chunks <WxH>`** option to specify a grid layout. For example,
 `--chunks 2x4` uses a grid 2 chunks wide and 4 chunks high. Ideally, the
@@ -208,8 +199,6 @@ parallelism.
 In principle, you might see some seams or artifacts along the chunk boundaries.
 In practice, these tend to be entirely imperceptible, even with the aid of
 digital analysis. If you find otherwise, let me know! I'd love to take a look.
-
-[qql026]: https://qql.art/token/0x01f93c96448ebd097a1a2a5358a4b3550ad0354c5e0fbf8464caffff11280ac8
 
 ### Incremental animations
 

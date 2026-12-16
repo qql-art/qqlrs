@@ -39,6 +39,10 @@ impl<'a> Pen<'a> {
             return;
         }
         let dst = &mut self.pixels[y as usize * self.width as usize + x as usize];
+        if coverage == 255 && self.color[0] == 255 {
+            *dst = u32::from_be_bytes(self.color.map(|v| v as u8));
+            return;
+        }
         let mut channels = dst.to_be_bytes();
         let s = coverage + 1;
         let a = self.color[0] * s;

@@ -19,6 +19,11 @@ npm test
 npm run compare
 ```
 
+The comparison builds the CLI in `target/compatibility-build` under the
+repository root and runs a copy of the executable Cargo reports. The report
+records its SHA-256 hash and, when available, the Git commit and whether
+the working tree had changes. External `--legacy` builds record only the hash.
+
 Open `../target/compatibility-v0.2.0/index.html` locally. The report uses relative image paths.
 The machine-readable file next to it is `report.json`. Rendering hundreds of images
 can take several minutes and uses about 2 GB of disk. Use `JOBS=2 npm run compare`

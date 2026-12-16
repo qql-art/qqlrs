@@ -295,7 +295,7 @@
   </article>
 </main>
 <script>
-  const { rows, config, block, legacy } = QQL_EMBEDDED_REPORT;
+  const { rows, config, block, legacy, source, rustHash } = QQL_EMBEDDED_REPORT;
   const el = (id) => document.getElementById(id),
     total = config.width * config.height;
   // Preserve tiny nonzero errors when comparing nearly identical renders.
@@ -325,7 +325,9 @@
     " · " +
     config.platform +
     " " +
-    config.arch;
+    config.arch +
+    (source ? " · " + source.commit.slice(0, 10) + (source.dirty ? " (modified)" : "") : "") +
+    " · binary " + rustHash.slice(0, 10);
   let selection = [],
     current = Number(location.hash.slice(1)),
     mode = -1;

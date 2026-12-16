@@ -196,9 +196,8 @@ exceed that number (like, `--chunks 16x16`) but this will probably make things
 slower. The default value is `--chunks 1x1`, which corresponds to no
 parallelism.
 
-In principle, you might see some seams or artifacts along the chunk boundaries.
-In practice, these tend to be entirely imperceptible, even with the aid of
-digital analysis. If you find otherwise, let me know! I'd love to take a look.
+Each chunk uses the same pixel coordinates as the full image. Changing the
+grid should preserve every pixel, including at odd widths and in cropped views.
 
 ### Incremental animations
 
@@ -244,6 +243,11 @@ ffmpeg -framerate 30 -i build/out%04d.png -vf format=yuv420p build/out.mp4
 (The `-vf format=yuv420p` arguments instruct FFmpeg to use YUV 4:2:0 chroma
 subsampling; this slightly degrades color quality, but makes the video
 compatible with more players.)
+
+By default, the last frame adds the splatters. With
+**`--splatter-immediately`**, intermediate frames preview splatters on a
+separate layer. In both modes the final frame and the canvas returned by
+`art::draw` should match a still render pixel for pixel.
 
 Rendering with `--animate` is *much faster* than successively re-rendering
 QQLs. All the layout information only has to be computed once, and each frame

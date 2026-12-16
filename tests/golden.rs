@@ -53,33 +53,11 @@ fn check_golden(dt: &DrawTarget, golden_filepath: &Path) -> anyhow::Result<()> {
         (golden.width(), golden.height())
     );
 
-    let actual_pixels = dt.get_data().iter();
-    let golden_pixels = golden.enumerate_pixels();
-    for (actual_px, (x, y, golden_px)) in actual_pixels.zip(golden_pixels) {
-        let [ab, ag, ar, _aa] = actual_px.to_le_bytes();
-        let [gr, gg, gb, _ga] = golden_px.0;
-        // Use a simple L-infinity norm for now. Can refine if we need to.
-        assert_px_close((x, y), (ar, ag, ab), (gr, gg, gb));
+    for (&pixel, (x, y, expected)) in dt.get_data().iter().zip(golden.enumerate_pixels()) {
+        let [a, r, g, b] = pixel.to_be_bytes();
+        assert_eq!([r, g, b, a], expected.0, "pixel ({x}, {y})");
     }
-
     Ok(())
-}
-
-fn assert_px_close((x, y): (u32, u32), actual: (u8, u8, u8), golden: (u8, u8, u8)) {
-    const THRESHOLD: u32 = 16;
-    let dr = channel_delta(actual.0, golden.0);
-    let dg = channel_delta(actual.1, golden.1);
-    let db = channel_delta(actual.2, golden.2);
-    if dr > THRESHOLD || dg > THRESHOLD || db > THRESHOLD {
-        panic!(
-            "at ({}, {}): expected ~{:?}, got {:?}; max allowed deviation is {}",
-            x, y, golden, actual, THRESHOLD
-        );
-    }
-}
-
-fn channel_delta(u: u8, v: u8) -> u32 {
-    ((u as i32) - (v as i32)).abs() as u32
 }
 
 // Pick some QQLs to cover all the `Structure::*` and `ColorMode::*` options, as well as the linear

@@ -48,3 +48,17 @@ from 45.48 to 23.04 seconds.
   PNGs byte for byte with the frozen 0.2.0 reference. All 12 matched in
   both single and eight-chunk modes. This checks that optimization preserves
   the renderer's output. JavaScript and 0.1.0 have different rasterization.
+
+## Repeat the native check
+
+From the repository root, run the following command.
+
+```sh
+cargo run --locked --release --example print_benchmark
+```
+
+The example prints CSV timings for the current checkout and fails if any
+pixel differs between the single and eight-chunk renders. It runs the batch
+in one process and times color loading and drawing, excluding PNG encoding
+and validation. To also check against saved full-size PNGs named by token ID
+(e.g. `103.png`), append `-- /path/to/references` to the command.

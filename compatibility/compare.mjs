@@ -7,7 +7,7 @@ process.chdir(fileURLToPath(new URL(".", import.meta.url)));
 const legacy = process.argv.includes("--legacy");
 const root = !legacy ? "../target/compatibility-v0.2.0/" : "../target/compatibility/";
 const read = (file) => JSON.parse(fs.readFileSync(file));
-const { config, seeds, block, rustHash } = read(root + "run.json");
+const { config, seeds, block, rustHash, source } = read(root + "run.json");
 const fixture = read("minted.json");
 assert.deepEqual(seeds, fixture.seeds);
 assert.equal(block, fixture.block);
@@ -37,7 +37,7 @@ for (const [index, seed] of seeds.entries()) {
   }
   rows.push(row);
 }
-const report = { config, block, rustHash, rows, legacy };
+const report = { config, block, rustHash, source, rows, legacy };
 if (process.argv.includes("--record")) {
   // Produce a review candidate. Never auto-accept a change to the sentinel.
   const candidate = {

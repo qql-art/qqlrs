@@ -1131,17 +1131,6 @@ struct VirtualViewport {
     bottom: f64,
 }
 
-impl<'a> From<&'a FractionalViewport> for VirtualViewport {
-    fn from(vp: &'a FractionalViewport) -> Self {
-        Self {
-            left: vp.left() * VIRTUAL_W,
-            right: vp.right() * VIRTUAL_W,
-            top: vp.top() * VIRTUAL_H,
-            bottom: vp.bottom() * VIRTUAL_H,
-        }
-    }
-}
-
 /// Computes the actual output canvas dimensions given a viewport and the width of the full virtual
 /// canvas (as passed to `--width`). E.g., if the viewport specifies a width of 25% and the full
 /// width is 1000px, the output width will be 250px.
@@ -1153,30 +1142,20 @@ fn canvas_dimensions(fvp: &FractionalViewport, full_width: i32) -> (i32, i32) {
 }
 
 impl<PM: PaintMode> PaintCtx<PM> {
-    /// Assembles a new paint context.
-    ///
-    /// The given `FractionalViewport` overrides any viewport set in the `Config`.
-    fn new(config: &Config, fvp: &FractionalViewport, canvas_width: i32) -> Self {
-        let virtual_vp = VirtualViewport::from(fvp);
-
-        let (w, h) = canvas_dimensions(fvp, canvas_width);
-        let dt = PM::new_draw_target(w, h);
-
-        let min_circle_steps = f64::max(8.0, config.min_circle_steps.unwrap_or(0) as f64);
-        let scale_ratio = canvas_width as f64 / VIRTUAL_W;
-
+    fn new(config: &Config, frame: hairline::Frame, w: i32, h: i32) -> Self {
+        let scale_ratio = f64::from(frame.width) / VIRTUAL_W;
         Self {
-            maybe_draw_target: dt,
-            min_circle_steps,
+            maybe_draw_target: PM::new_draw_target(w, h),
+            min_circle_steps: f64::max(8.0, config.min_circle_steps.unwrap_or(0) as f64),
             scale_ratio,
             raster: wide::Rasterizer::default(),
-            frame: hairline::Frame {
-                width: canvas_width,
-                height: (i64::from(canvas_width) * 5 / 4) as i32,
-                left: (virtual_vp.left * scale_ratio).round() as i32,
-                top: (virtual_vp.top * scale_ratio).round() as i32,
+            frame,
+            viewport: VirtualViewport {
+                left: f64::from(frame.left) / scale_ratio,
+                right: f64::from(frame.left + w) / scale_ratio,
+                top: f64::from(frame.top) / scale_ratio,
+                bottom: f64::from(frame.top + h) / scale_ratio,
             },
-            viewport: virtual_vp,
         }
     }
 
@@ -1186,8 +1165,9 @@ impl<PM: PaintMode> PaintCtx<PM> {
 }
 
 #[derive(Debug, Copy, Clone)]
-enum Background {
+enum Background<'a> {
     Transparent,
+    Previous(&'a [u32]),
     Opaque,
 }
 
@@ -1305,7 +1285,7 @@ enum SplatterSink<'a> {
 #[allow(clippy::too_many_arguments)]
 fn render<PM: PaintMode>(
     canvas_width: i32,
-    background: Background,
+    background: Background<'_>,
     traits: &Traits,
     color_db: &ColorDb,
     config: &Config,
@@ -1335,6 +1315,11 @@ fn render<PM: PaintMode>(
     let num_chunks: usize = (hsteps * vsteps).try_into().expect("too many chunks!");
 
     let canvas_dims = canvas_dimensions(full_fvp, canvas_width);
+    // Round the crop once. Converting each tile back through fractional
+    // coordinates can shift a whole row or column of tiles by one pixel.
+    let full_height = (i64::from(canvas_width) * 5 / 4) as i32;
+    let origin_x = (full_fvp.left() * f64::from(canvas_width)).round() as i32;
+    let origin_y = (full_fvp.top() * f64::from(full_height)).round() as i32;
     let chunk_origin = |chunk_x: u32, chunk_y: u32| -> (i32, i32) {
         let (w, h) = canvas_dims;
         let x = f64::from(w) * (f64::from(chunk_x) / f64::from(hsteps));
@@ -1368,22 +1353,28 @@ fn render<PM: PaintMode>(
             "painting chunk ({}, {}): {}x{}+{}+{}px",
             x, y, width_px, height_px, left_px, top_px
         );
-        let (width_ratio, height_ratio) = (
-            full_fvp.width() / f64::from(canvas_dims.0),
-            full_fvp.height() / f64::from(canvas_dims.1),
-        );
-        let fvp = FractionalViewport::from_whlt(
-            f64::from(width_px) * width_ratio,
-            f64::from(height_px) * height_ratio,
-            f64::from(left_px) * width_ratio + full_fvp.left(),
-            f64::from(top_px) * height_ratio + full_fvp.top(),
-        );
-        let mut pctx = PaintCtx::<PM>::new(config, &fvp, canvas_width);
-        match (background, pctx.draw_target()) {
-            (Background::Transparent, _) => (),
-            (Background::Opaque, None) => (),
-            (Background::Opaque, Some(dt)) => dt.clear(background_color),
+        let frame = hairline::Frame {
+            width: canvas_width,
+            height: full_height,
+            left: origin_x + left_px,
+            top: origin_y + top_px,
         };
+        let mut pctx = PaintCtx::<PM>::new(config, frame, width_px, height_px);
+        match (background, pctx.draw_target()) {
+            (_, None) | (Background::Transparent, _) => (),
+            (Background::Opaque, Some(dt)) => dt.clear(background_color),
+            (Background::Previous(pixels), Some(dt)) => {
+                // Blending into a transparent layer and compositing it later
+                // would round each channel twice. Continue on the actual pixels.
+                let w = width_px as usize;
+                let stride = canvas_dims.0 as usize;
+                for y in 0..height_px as usize {
+                    let start = (top_px as usize + y) * stride + left_px as usize;
+                    dt.get_data_mut()[y * w..(y + 1) * w]
+                        .copy_from_slice(&pixels[start..start + w]);
+                }
+            }
+        }
         let mut colors_used = ColorsUsed::new();
         let mut new_splatter_points = Vec::new();
         paint_normal_points(
@@ -1458,7 +1449,7 @@ fn render<PM: PaintMode>(
         }
         drop(tx_output);
 
-        let mut pctx_final = PaintCtx::<PM>::new(config, full_fvp, canvas_width);
+        let mut output_canvas = PM::new_draw_target(canvas_dims.0, canvas_dims.1);
         let mut chunks_composited = 0;
         let mut expected_splatter_points = None;
         while let Ok(output) = rx_output.recv() {
@@ -1470,14 +1461,14 @@ fn render<PM: PaintMode>(
                 if output.rng != *rng {
                     panic!("rng state mismatch");
                 }
-                if cfg!(debug)
+                if cfg!(debug_assertions)
                     && output.splatter_points != *expected_splatter_points.as_ref().unwrap()
                 {
                     panic!("new splatter points mismatch");
                 }
             }
             PM::superimpose(
-                &mut pctx_final.maybe_draw_target,
+                &mut output_canvas,
                 &output.dt_components,
                 output.left_px,
                 output.top_px,
@@ -1486,7 +1477,7 @@ fn render<PM: PaintMode>(
             chunks_composited += 1;
         }
         assert_eq!(chunks_composited, num_chunks, "missing some chunks");
-        pctx_final.maybe_draw_target
+        output_canvas
     })
 }
 
@@ -1745,7 +1736,7 @@ fn draw_clean_circle<PM: PaintMode>(
     }
 }
 
-fn as_image(dt: &DrawTarget) -> raqote::Image {
+fn as_image(dt: &DrawTarget) -> raqote::Image<'_> {
     raqote::Image {
         width: dt.width(),
         height: dt.height(),
@@ -1889,14 +1880,10 @@ pub fn draw<F: FnMut(Frame)>(
                 /// The RNG state after all normal points and after any splatter points that have
                 /// been painted so far.
                 rng: Rng,
-                /// Colors used by splatters only. Saved separately to preserve iteration order.
-                colors_used: ColorsUsed,
             }
-            enum Splatters {
-                Eager(EagerSplatters),
-                Deferred(Vec<Point>),
-            }
-            let mut splatters = if config.splatter_immediately {
+            // The eager preview needs a separate RNG because normal points
+            // always precede all splatters in the canonical draw order.
+            let mut preview = if config.splatter_immediately && batch_sizes.len() > 1 {
                 let layer = DrawTarget::new(fb.width(), fb.height());
                 let output_buf = DrawTarget::new(fb.width(), fb.height());
                 // Compute output state by pre-rendering all the normal points.
@@ -1918,124 +1905,94 @@ pub fn draw<F: FnMut(Frame)>(
                     &mut ColorsUsed::new(),
                     &mut rng,
                 );
-                Splatters::Eager(EagerSplatters {
+                Some(EagerSplatters {
                     layer,
                     output_buf,
                     rng,
-                    colors_used: ColorsUsed::new(),
                 })
             } else {
-                Splatters::Deferred(Vec::new())
+                None
             };
 
             let mut frame_number = 0;
-            consume_frame(Frame {
-                dt: &fb,
-                number: Some(frame_number),
-            });
-            frame_number += 1;
-
-            let mut emit_incremental_frame =
-                |layer: &DrawTarget, splatters: Option<&mut EagerSplatters>| {
-                    assert_eq!((layer.width(), layer.height()), (fb.width(), fb.height()));
-                    superimpose(&mut fb, as_image(layer), (0, 0));
-                    let buf = match splatters {
-                        None => &mut fb,
-                        Some(splatters) => {
-                            let buf = &mut splatters.output_buf;
-                            buf.get_data_mut().copy_from_slice(fb.get_data());
-                            superimpose(buf, as_image(&splatters.layer), (0, 0));
-                            buf
-                        }
-                    };
-                    consume_frame(Frame {
-                        dt: buf,
-                        number: Some(frame_number),
-                    });
-                    frame_number += 1;
-                };
-
+            let mut emit = |dt: &DrawTarget| {
+                consume_frame(Frame {
+                    dt,
+                    number: Some(frame_number),
+                });
+                frame_number += 1;
+            };
+            emit(&fb);
+            let mut splatters = Vec::new();
             let mut points = points.0.as_slice();
-            for size in batch_sizes {
+            let batches = batch_sizes.len();
+            for (index, size) in batch_sizes.into_iter().enumerate() {
                 let (batch, rest) = points.split_at(size);
-                match &mut splatters {
-                    Splatters::Deferred(splatter_points) => {
-                        let dt = render::<paint_mode::Paint>(
+                points = rest;
+                let prev_len = splatters.len();
+                fb = render::<paint_mode::Paint>(
+                    canvas_width,
+                    Background::Previous(fb.get_data()),
+                    &traits,
+                    color_db,
+                    config,
+                    &stack_offset,
+                    NormalPoints::Some {
+                        points: batch,
+                        splatter_sink: SplatterSink::Deferred(&mut splatters),
+                    },
+                    &[],
+                    &color_scheme,
+                    &mut colors_used,
+                    &mut rng,
+                );
+                if !config.splatter_immediately {
+                    emit(&fb);
+                } else if index + 1 < batches {
+                    let preview = preview.as_mut().unwrap();
+                    if prev_len < splatters.len() {
+                        preview.layer = render::<paint_mode::Paint>(
                             canvas_width,
-                            Background::Transparent,
-                            &traits,
-                            color_db,
-                            config,
-                            &stack_offset,
-                            NormalPoints::Some {
-                                points: batch,
-                                splatter_sink: SplatterSink::Deferred(splatter_points),
-                            },
-                            &[], // no extra splatter points
-                            &color_scheme,
-                            &mut colors_used,
-                            &mut rng,
-                        );
-                        emit_incremental_frame(&dt, None);
-                    }
-                    Splatters::Eager(splatters) => {
-                        let mut these_splatters = Vec::new();
-                        let normal_layer = render::<paint_mode::Paint>(
-                            canvas_width,
-                            Background::Transparent,
-                            &traits,
-                            color_db,
-                            config,
-                            &stack_offset,
-                            NormalPoints::Some {
-                                points: batch,
-                                splatter_sink: SplatterSink::Deferred(&mut these_splatters),
-                            },
-                            &[], // no extra splatter points
-                            &color_scheme,
-                            &mut colors_used,
-                            &mut rng,
-                        );
-                        let splatter_layer = render::<paint_mode::Paint>(
-                            canvas_width,
-                            Background::Transparent,
+                            Background::Previous(preview.layer.get_data()),
                             &traits,
                             color_db,
                             config,
                             &stack_offset,
                             NormalPoints::None,
-                            &these_splatters,
+                            &splatters[prev_len..],
                             &color_scheme,
-                            &mut splatters.colors_used,
-                            &mut splatters.rng,
+                            &mut ColorsUsed::new(),
+                            &mut preview.rng,
                         );
-                        superimpose(&mut splatters.layer, as_image(&splatter_layer), (0, 0));
-                        emit_incremental_frame(&normal_layer, Some(splatters));
                     }
+                    preview
+                        .output_buf
+                        .get_data_mut()
+                        .copy_from_slice(fb.get_data());
+                    superimpose(&mut preview.output_buf, as_image(&preview.layer), (0, 0));
+                    emit(&preview.output_buf);
                 }
-                points = rest;
             }
-
-            // Finish processing splatters: either render them all if they were deferred, or
-            // register their colors used now that we've gotten all the normal points' colors.
-            match splatters {
-                Splatters::Eager(splatters) => colors_used.extend(&splatters.colors_used),
-                Splatters::Deferred(splatter_points) => {
-                    let dt = render::<paint_mode::Paint>(
-                        canvas_width,
-                        Background::Transparent,
-                        &traits,
-                        color_db,
-                        config,
-                        &stack_offset,
-                        NormalPoints::None,
-                        splatter_points.as_slice(),
-                        &color_scheme,
-                        &mut colors_used,
-                        &mut rng,
-                    );
-                    emit_incremental_frame(&dt, None);
-                }
+            // Paint the final splatters directly over the completed normal
+            // points in both modes. This also returns the actual last frame.
+            drop(preview);
+            if !splatters.is_empty() {
+                fb = render::<paint_mode::Paint>(
+                    canvas_width,
+                    Background::Previous(fb.get_data()),
+                    &traits,
+                    color_db,
+                    config,
+                    &stack_offset,
+                    NormalPoints::None,
+                    &splatters,
+                    &color_scheme,
+                    &mut colors_used,
+                    &mut rng,
+                );
+            }
+            if !config.splatter_immediately || batches != 0 {
+                emit(&fb);
             }
             fb
         }

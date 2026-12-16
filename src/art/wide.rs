@@ -495,4 +495,60 @@ mod tests {
             assert_eq!(total, expected);
         }
     }
+
+    // Exercise many subpixel positions, eccentricities, joins, and clip
+    // boundaries with a deterministic sequence independent of QQL's RNG.
+    #[test]
+    fn clipped_ellipses_match_full_coverage() {
+        let mut seed: u64 = 7;
+        let mut rand = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 32) as u32 as f64) / (u32::MAX as f64)
+        };
+        let mut r = Rasterizer::default();
+        for i in 0..5000 {
+            let w = 1. + rand() * 20.;
+            let radius = 0.03 + rand().powi(3) * 300.;
+            let rx = radius;
+            let ry = radius * (0.97 + rand() * 0.06);
+            let (x, y) = (rand() * 412. - 78., rand() * 412. - 78.);
+            let step = TAU / (8. + radius * (0.2 + rand() * 4.));
+            let mut t: f64 = 0.;
+            r.points.clear();
+            while t < TAU {
+                r.points
+                    .push(((x + t.cos() * rx) as f32, (y + t.sin() * ry) as f32));
+                t += step;
+            }
+            let startx = (rand() * 200.) as i32 - 50;
+            let starty = (rand() * 200.) as i32 - 50;
+            let endx = startx + 1 + (rand() * 350.) as i32;
+            let endy = starty + 1 + (rand() * 350.) as i32;
+            let clip = Clip {
+                x: startx..endx,
+                y: starty..endy,
+            };
+            let mut full = vec![];
+            let mut clipped = vec![];
+            r.coverage(
+                w as f32,
+                Clip {
+                    x: -512..1024,
+                    y: -512..1024,
+                },
+                |x, y, a| {
+                    if clip.x.contains(&x) && clip.y.contains(&y) {
+                        full.push((x, y, a))
+                    }
+                },
+            );
+            r.coverage(w as f32, clip, |x, y, a| clipped.push((x, y, a)));
+            assert!(
+                full == clipped,
+                "{i} {radius} {w} {:?} {:?}",
+                full.len(),
+                clipped.len()
+            );
+        }
+    }
 }

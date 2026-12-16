@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>QQL · Render comparison</title>
+<style>
+  * {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+    color: #252620;
+    background: #f6f5ef;
+    font: 14px system-ui;
+  }
+  header,
+  main {
+    max-width: 1800px;
+    margin: auto;
+    padding: 20px 3vw;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    border-bottom: 1px solid #c9c9c1;
+    flex-wrap: wrap;
+  }
+  h1,
+  h2 {
+    font: 32px Georgia;
+    margin: 0;
+  }
+  h2 {
+    font-size: 27px;
+  }
+  header strong {
+    font-size: 17px;
+  }
+  header div {
+    color: #54554b;
+  }
+  header a {
+    margin-left: auto;
+  }
+  a {
+    color: inherit;
+  }
+  small,
+  code,
+  figcaption {
+    font: 12px ui-monospace, monospace;
+  }
+  code {
+    overflow-wrap: anywhere;
+  }
+  main {
+    display: grid;
+    grid-template-columns: 250px 1fr;
+    gap: 2vw;
+  }
+  aside {
+    min-width: 0;
+  }
+  article {
+    min-width: 0;
+  }
+  button,
+  select,
+  input {
+    color: inherit;
+    background: transparent;
+    border: 1px solid #c2c2b8;
+    border-radius: 4px;
+    padding: 8px;
+    font: inherit;
+  }
+  button,
+  select {
+    cursor: pointer;
+  }
+  button:hover,
+  summary:hover {
+    background: #e7e6db;
+  }
+  select,
+  input {
+    width: 100%;
+    margin-bottom: 7px;
+  }
+  #list {
+    overflow: auto;
+    height: calc(100vh - 297px);
+    min-height: 250px;
+  }
+  #list button,
+  .columns {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    width: 100%;
+    text-align: right;
+    border: 0;
+    border-bottom: 1px solid #ddddd5;
+    border-radius: 0;
+    font: 13px ui-monospace, monospace;
+    padding: 10px 7px;
+  }
+  #list button span:first-child,
+  .columns span:first-child {
+    text-align: left;
+  }
+  .columns {
+    color: #66675f;
+    font-size: 11px;
+  }
+  #list .active {
+    background: #273f37;
+    color: white;
+  }
+  .bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .bar h2 {
+    margin-right: auto;
+  }
+  #seed {
+    display: block;
+    margin: 12px 0;
+    color: #616459;
+  }
+  #metrics {
+    display: flex;
+    gap: 1.7vw;
+    flex-wrap: wrap;
+    margin: 16px 0;
+  }
+  #metrics b {
+    display: block;
+    font-size: 18px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+  #metrics span,
+  footer {
+    font-size: 12px;
+    color: #62645c;
+  }
+  #art {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+  figure {
+    margin: 0;
+  }
+  figcaption {
+    margin: 0 0 8px;
+  }
+  img {
+    width: 100%;
+    display: block;
+    cursor: zoom-in;
+    background: #deded6;
+    aspect-ratio: 4/5;
+  }
+  #zoom {
+    display: none;
+  }
+  #zoom img {
+    max-width: 100%;
+    width: 800px;
+    cursor: zoom-out;
+    margin: 10px auto;
+  }
+  summary {
+    cursor: pointer;
+    padding: 8px 0;
+  }
+  footer {
+    line-height: 1.55;
+    margin-top: 12px;
+  }
+  #badge {
+    font-size: 12px;
+    color: #943a16;
+  }
+  @media (max-width: 870px) {
+    main {
+      display: flex;
+      flex-direction: column-reverse;
+    }
+    #list {
+      height: 240px;
+    }
+    header {
+      gap: 10px;
+    }
+    #art {
+      gap: 5px;
+    }
+    figcaption {
+      font-size: 10px;
+    }
+    #metrics {
+      gap: 12px;
+    }
+  }
+</style>
+<header>
+  <h1>QQL / Render comparison</h1>
+  <div id="summary"></div>
+  <a href="report.json">Raw results ↗</a>
+</header>
+<main>
+  <aside>
+    <input
+      id="find"
+      type="search"
+      placeholder="Find token # or seed"
+      aria-label="Find token"
+    />
+    <select id="filter" aria-label="Filter tokens">
+      <option value="all">All tokens</option>
+      <option value="different">Pixel differences</option>
+      <option value="equal">Exact matches</option>
+      <option value="drift">Changed since baseline</option>
+    </select>
+    <select id="sort" aria-label="Sort tokens">
+      <option value="coarse">Largest 8 × 8 mean error</option>
+      <option value="shift">Largest mean RGB shift</option>
+      <option value="peak">Largest local difference</option>
+      <option value="large">Most pixels over 32</option>
+      <option value="changed">Most differing pixels</option>
+      <option value="mae">Largest RGBA mean error</option>
+      <option value="id">Token number</option>
+    </select>
+    <div class="columns">
+      <span id="count"></span><span>8 × 8</span><span>Δ &gt; 32</span>
+    </div>
+    <div id="list"></div>
+  </aside>
+  <article>
+    <div class="bar">
+      <h2 id="title"></h2>
+      <span id="badge"></span
+      ><button id="prev" aria-label="Previous token">←</button
+      ><button id="next" aria-label="Next token">→</button>
+    </div>
+    <code id="seed"></code>
+    <div class="bar" id="comparison" hidden>
+      <button id="toggle">Show qqlrs 0.1.0</button><span id="delta"></span>
+    </div>
+    <div id="metrics"></div>
+    <div id="art">
+      <figure>
+        <figcaption>JavaScript</figcaption>
+        <img alt="QQL JavaScript" />
+      </figure>
+      <figure>
+        <figcaption>Rust</figcaption>
+        <img alt="qqlrs" />
+      </figure>
+      <figure>
+        <figcaption>Difference ×8</figcaption>
+        <img alt="Difference heatmap" />
+      </figure>
+    </div>
+    <div id="zoom">
+      <div class="bar">
+        <button>1 · JavaScript</button><button>2 · Rust</button
+        ><button>3 · Difference</button><button>Esc · All</button>
+      </div>
+      <img alt="Enlarged comparison" />
+    </div>
+    <footer>
+      Click a render to enlarge. Use 1, 2 and 3 to switch views, Esc to return,
+      and ← → to step through the list.
+      <details>
+        <summary>Reading the results</summary>
+        Exact equality compares all four decoded RGBA channels, including alpha.
+        Δ is the largest absolute channel difference per pixel on a 0–255 scale.
+        The heatmap uses red at 8× Δ, green at 2× and blue at 1×, each capped at
+        255. Black means identical. RGB shift is the average signed channel
+        change (Rust minus JavaScript), with positive values indicating a higher
+        mean in Rust. The 8 × 8 score averages absolute differences between
+        block mean RGB values. Peak is the largest single block channel
+        difference. These help rank broad shifts and local changes without
+        changing the exact test. A baseline change means a renderer's raw pixel
+        hash changed for that token or the token is new.
+        <p id="environment"></p>
+      </details>
+    </footer>
+  </article>
+</main>
+<script>
+  const { rows, config, block, legacy } = QQL_EMBEDDED_REPORT;
+  const el = (id) => document.getElementById(id),
+    total = config.width * config.height;
+  // Preserve tiny nonzero errors when comparing nearly identical renders.
+  const metric = (v, digits) =>
+    v && Math.abs(v) < 10 ** -digits ? v.toExponential(1) : v.toFixed(digits);
+  const pct = (n) => ((100 * n) / total).toFixed(2) + "%";
+  const different = rows.filter((r) => r.changed).length;
+  el("summary").innerHTML =
+    "<strong>" +
+    different +
+    " / " +
+    rows.length +
+    "</strong> differ · " +
+    (rows.length - different) +
+    " identical · " +
+    rows.filter((r) => r.drift.length).length +
+    " baseline changes";
+  el("environment").textContent =
+    "Ethereum block " +
+    block.toLocaleString("en-US") +
+    " · " +
+    config.width +
+    " × " +
+    config.height +
+    " · Chrome " +
+    config.chrome +
+    " · " +
+    config.platform +
+    " " +
+    config.arch;
+  let selection = [],
+    current = Number(location.hash.slice(1)),
+    mode = -1;
+  let original = false;
+  if (!legacy)
+    document.querySelector("h1").textContent = "QQL / qqlrs 0.2.0";
+  el("toggle").onclick = () => {
+    original = !original;
+    show(current);
+  };
+  const images = Array.from(document.querySelectorAll("#art img"));
+  function zoom(n) {
+    mode = n;
+    el("art").style.display = n < 0 ? "grid" : "none";
+    el("zoom").style.display = n < 0 ? "none" : "block";
+    if (n >= 0) el("zoom").lastElementChild.src = images[n].src;
+  }
+  function show(id) {
+    const r = selection.find((t) => t.id === id);
+    if (!r) return;
+    current = id;
+    location.replace("#" + id);
+    el("title").textContent = "QQL #" + id;
+    el("seed").textContent = r.seed;
+    el("badge").textContent = r.drift.length
+      ? "Baseline · " + r.drift.join(" + ")
+      : "";
+    el("comparison").hidden = !r.before;
+    el("comparison").style.display = r.before ? "flex" : "none";
+    if (!r.before) original = false;
+    if (r.before) {
+      el("delta").textContent =
+        "Mean RGBA error " +
+        metric(r.before.mae, 4) +
+        " → " +
+        metric(r.mae, 4) +
+        "   ·   RGB shift " +
+        metric(r.before.shift, 4) +
+        " → " +
+        metric(r.shift, 4);
+      el("toggle").textContent = original
+        ? "Show qqlrs 0.2.0"
+        : "Show qqlrs 0.1.0";
+    }
+    document.querySelectorAll("figcaption")[1].textContent = legacy
+      ? "Rust"
+      : original
+      ? "qqlrs 0.1.0"
+      : "qqlrs 0.2.0";
+    document.querySelectorAll("figcaption")[2].textContent = original
+      ? "Original difference ×8"
+      : "Difference ×8";
+    const stats = {
+      "Different pixels": r.changed.toLocaleString("en-US"),
+      "Δ > 32": pct(r.large),
+      "Max Δ": r.max,
+      "Mean RGBA error": metric(r.mae, 3),
+      "8 × 8 error": metric(r.coarse, 3),
+      "Peak block": metric(r.peak, 2),
+      "RGB shift": (r.shift > 0 ? "+" : "") + metric(r.shift, 2),
+    };
+    el("metrics").style.display = original ? "none" : "flex";
+    el("metrics").innerHTML = Object.entries(stats)
+      .map(([k, v]) => "<div><span>" + k + "</span><b>" + v + "</b></div>")
+      .join("");
+    images.forEach(
+      (img, i) =>
+        (img.src =
+          (original && i !== 0 ? "../compatibility/" : "") +
+          ["js", "rs", "diff"][i] +
+          "/" +
+          id +
+          ".png")
+    );
+    zoom(mode);
+    document.querySelector(".active")?.classList.remove("active");
+    const b = el("row" + id);
+    b.classList.add("active");
+    const list = el("list");
+    const y = b.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    if (y < 0 || y + b.offsetHeight > list.clientHeight)
+      list.scrollTop += y - list.clientHeight / 2;
+  }
+  function update() {
+    const q = el("find").value.trim().toLowerCase().replace(/^#/, "");
+    const k = el("sort").value,
+      f = el("filter").value;
+    selection = rows.filter(
+      (r) =>
+        (!q || String(r.id) === q || (q.length > 3 && r.seed.includes(q))) &&
+        (f === "all" ||
+          (f === "different" && r.changed) ||
+          (f === "equal" && !r.changed) ||
+          (f === "drift" && r.drift.length))
+    );
+    selection.sort((a, b) =>
+      k === "id"
+        ? a.id - b.id
+        : k === "improvement"
+        ? b.improvement - a.improvement
+        : Math.abs(b[k]) - Math.abs(a[k]) || a.id - b.id
+    );
+    el("count").textContent = selection.length + " found";
+    el("list").innerHTML = selection
+      .map(
+        (r) =>
+          '<button id="row' +
+          r.id +
+          '"><span>#' +
+          r.id +
+          (r.drift.length ? " *" : "") +
+          "</span><span>" +
+          metric(r.coarse, 2) +
+          "</span><span>" +
+          pct(r.large) +
+          "</span></button>"
+      )
+      .join("");
+    document.querySelector("article").hidden = !selection.length;
+    if (selection.length)
+      show(selection.some((t) => t.id === current) ? current : selection[0].id);
+  }
+  function step(n) {
+    if (selection.length)
+      show(
+        selection[
+          (selection.findIndex((r) => r.id === current) +
+            n +
+            selection.length) %
+            selection.length
+        ].id
+      );
+  }
+  el("list").onclick = (e) =>
+    show(Number(e.target.closest("button")?.id.slice(3)));
+  el("prev").onclick = () => step(-1);
+  el("next").onclick = () => step(1);
+  images.forEach((img, i) => (img.onclick = () => zoom(i)));
+  document
+    .querySelectorAll("#zoom button")
+    .forEach((b, i) => (b.onclick = () => zoom(i === 3 ? -1 : i)));
+  el("zoom").lastElementChild.onclick = () => zoom(-1);
+  document.onkeydown = (e) => {
+    if (
+      ["INPUT", "SELECT"].includes(e.target.tagName) ||
+      e.metaKey ||
+      e.ctrlKey
+    )
+      return;
+    if (e.key === "ArrowRight") step(1);
+    if (e.key === "ArrowLeft") step(-1);
+    if (["1", "2", "3"].includes(e.key)) zoom(Number(e.key) - 1);
+    if (e.key === "Escape") zoom(-1);
+  };
+  for (const id of ["find", "sort", "filter"]) el(id).oninput = update;
+  if (rows.every((r) => r.before)) {
+    el("sort").add(new Option("Largest improvement", "improvement"));
+  }
+  update();
+</script>

@@ -117,7 +117,10 @@ try {
       }
     }
   }
-  fs.rmSync(out + "/run.json", { force: true });
+  // Once workers start replacing PNGs, the previous metrics and report
+  // no longer describe a complete set of images.
+  for (const name of ["run.json", "index.html", "report.json", "candidate.json"])
+    fs.rmSync(resolve(out, name), { force: true });
   await Promise.all(Array.from({ length: jobs }, worker));
   if (errors.length) throw Error("Failed token IDs: " + errors.join(","));
   if (sha(fs.readFileSync(binary)) !== rustHash) throw Error("Renderer changed during run");

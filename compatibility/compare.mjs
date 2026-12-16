@@ -1,8 +1,19 @@
 import fs from "node:fs";
+import { parseArgs } from "node:util";
 import { analyze } from "./analyze.mjs";
 import assert from "node:assert/strict";
 import { changes } from "./pixels.mjs";
 import { fileURLToPath } from "node:url";
+
+const { values } = parseArgs({
+  options: {
+    render: { type: "boolean" },
+    strict: { type: "boolean" },
+    record: { type: "boolean" },
+  },
+});
+if (values.render) await import("./render.mjs");
+
 process.chdir(fileURLToPath(new URL(".", import.meta.url)));
 const root = "../target/render-comparison/";
 const read = (file) => JSON.parse(fs.readFileSync(file));
@@ -25,7 +36,7 @@ for (const [index, seed] of seeds.entries()) {
   rows.push(row);
 }
 const report = { config, block, rustHash, source, rows };
-if (process.argv.includes("--record")) {
+if (values.record) {
   // Produce a review candidate. Never auto-accept a change to the sentinel.
   const candidate = {
     config,
@@ -63,9 +74,5 @@ if (baseline) {
     );
   else console.log("All renderer fingerprints match baseline.");
 }
-if (
-  !baseline ||
-  drift.length ||
-  (process.argv.includes("--strict") && diff.length)
-)
+if (!baseline || drift.length || (values.strict && diff.length))
   process.exitCode = 1;

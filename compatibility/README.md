@@ -80,6 +80,6 @@ the generated PNGs in git.
 ## Reference results
 
 At block 26639297 on Chrome 159.0.8154.107, macOS arm64, qqlrs 0.2.0
-matched 237 exactly with mean
-error 0.00001117. Of the 8,472 differing pixels, 8,156 had a maximum
+matched 237 of 348 images exactly. Mean absolute RGBA channel error was
+0.00001117 on a 0–255 scale. Of the 8,472 differing pixels, 8,156 had a maximum
 channel error of one. These measurements apply to the reference environment.

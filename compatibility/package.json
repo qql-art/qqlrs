@@ -6,7 +6,7 @@
     "snapshot": "node snapshot.mjs",
     "test": "node --test *.test.mjs",
     "native": "node native.mjs",
-    "compare": "node run.mjs",
+    "compare": "node compare.mjs --render",
     "check": "node compare.mjs"
   },
   "dependencies": {

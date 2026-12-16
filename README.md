@@ -355,15 +355,6 @@ The [compatibility suite](compatibility/README.md) compares 348 minted QQLs
 at 800 × 1000. In the reference environment, 237 match JavaScript pixel for
 pixel. Antialiasing can vary with resolution, browser and platform.
 
-To reproduce the previous renderer, install the last 0.1.0 commit separately.
-There was no release tag for that version.
-
-```sh
-cargo install --locked --git https://github.com/qql-art/qqlrs \
-  --rev 8648a907b03367f37aade95902dbb7eca3a7208a \
-  --root "$HOME/.qqlrs/0.1.0" --bin qql-cli
-```
-
 ### Implementation-defined transcendentals
 
 *See docs on `qql::rand::gauss` for more details.*

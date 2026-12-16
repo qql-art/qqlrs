@@ -4,8 +4,7 @@ import assert from "node:assert/strict";
 import { changes } from "./pixels.mjs";
 import { fileURLToPath } from "node:url";
 process.chdir(fileURLToPath(new URL(".", import.meta.url)));
-const legacy = process.argv.includes("--legacy");
-const root = !legacy ? "../target/compatibility-v0.2.0/" : "../target/compatibility/";
+const root = "../target/render-comparison/";
 const read = (file) => JSON.parse(fs.readFileSync(file));
 const { config, seeds, block, rustHash, source } = read(root + "run.json");
 const fixture = read("minted.json");
@@ -14,11 +13,8 @@ assert.equal(block, fixture.block);
 assert.ok(seeds.length > 0);
 assert.equal(new Set(seeds).size, seeds.length);
 const { width, height } = config;
-const baselinePath = legacy ? "legacy-baseline.json" : "baseline.json";
+const baselinePath = "baseline.json";
 const baseline = fs.existsSync(baselinePath) ? read(baselinePath) : null;
-const originalPath = "../target/compatibility/report.json";
-const original =
-  !legacy && fs.existsSync(originalPath) ? read(originalPath) : null;
 const rows = [];
 fs.mkdirSync(root + "diff", { recursive: true });
 for (const [index, seed] of seeds.entries()) {
@@ -26,18 +22,9 @@ for (const [index, seed] of seeds.entries()) {
   const metrics = analyze(root, id, width, height);
   const row = { id, seed, ...metrics };
   row.drift = changes(row, baseline?.rows[index]);
-  const before = original?.rows[index];
-  if (before && before.seed === seed && before.js === row.js) {
-    row.before = {
-      mae: before.mae,
-      shift: before.shift,
-      changed: before.changed,
-    };
-    row.improvement = before.mae - row.mae;
-  }
   rows.push(row);
 }
-const report = { config, block, rustHash, source, rows, legacy };
+const report = { config, block, rustHash, source, rows };
 if (process.argv.includes("--record")) {
   // Produce a review candidate. Never auto-accept a change to the sentinel.
   const candidate = {

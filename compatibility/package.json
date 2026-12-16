@@ -5,6 +5,7 @@
   "scripts": {
     "snapshot": "node snapshot.mjs",
     "test": "node --test *.test.mjs",
+    "native": "node native.mjs",
     "compare": "node run.mjs",
     "check": "node compare.mjs"
   },

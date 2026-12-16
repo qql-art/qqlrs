@@ -249,9 +249,6 @@
       ><button id="next" aria-label="Next token">→</button>
     </div>
     <code id="seed"></code>
-    <div class="bar" id="comparison" hidden>
-      <button id="toggle">Show qqlrs 0.1.0</button><span id="delta"></span>
-    </div>
     <div id="metrics"></div>
     <div id="art">
       <figure>
@@ -295,7 +292,7 @@
   </article>
 </main>
 <script>
-  const { rows, config, block, legacy, source, rustHash } = QQL_EMBEDDED_REPORT;
+  const { rows, config, block, source, rustHash } = QQL_EMBEDDED_REPORT;
   const el = (id) => document.getElementById(id),
     total = config.width * config.height;
   // Preserve tiny nonzero errors when comparing nearly identical renders.
@@ -331,13 +328,6 @@
   let selection = [],
     current = Number(location.hash.slice(1)),
     mode = -1;
-  let original = false;
-  if (!legacy)
-    document.querySelector("h1").textContent = "QQL / qqlrs 0.2.0";
-  el("toggle").onclick = () => {
-    original = !original;
-    show(current);
-  };
   const images = Array.from(document.querySelectorAll("#art img"));
   function zoom(n) {
     mode = n;
@@ -355,31 +345,6 @@
     el("badge").textContent = r.drift.length
       ? "Baseline · " + r.drift.join(" + ")
       : "";
-    el("comparison").hidden = !r.before;
-    el("comparison").style.display = r.before ? "flex" : "none";
-    if (!r.before) original = false;
-    if (r.before) {
-      el("delta").textContent =
-        "Mean RGBA error " +
-        metric(r.before.mae, 4) +
-        " → " +
-        metric(r.mae, 4) +
-        "   ·   RGB shift " +
-        metric(r.before.shift, 4) +
-        " → " +
-        metric(r.shift, 4);
-      el("toggle").textContent = original
-        ? "Show qqlrs 0.2.0"
-        : "Show qqlrs 0.1.0";
-    }
-    document.querySelectorAll("figcaption")[1].textContent = legacy
-      ? "Rust"
-      : original
-      ? "qqlrs 0.1.0"
-      : "qqlrs 0.2.0";
-    document.querySelectorAll("figcaption")[2].textContent = original
-      ? "Original difference ×8"
-      : "Difference ×8";
     const stats = {
       "Different pixels": r.changed.toLocaleString("en-US"),
       "Δ > 32": pct(r.large),
@@ -389,14 +354,12 @@
       "Peak block": metric(r.peak, 2),
       "RGB shift": (r.shift > 0 ? "+" : "") + metric(r.shift, 2),
     };
-    el("metrics").style.display = original ? "none" : "flex";
     el("metrics").innerHTML = Object.entries(stats)
       .map(([k, v]) => "<div><span>" + k + "</span><b>" + v + "</b></div>")
       .join("");
     images.forEach(
       (img, i) =>
         (img.src =
-          (original && i !== 0 ? "../compatibility/" : "") +
           ["js", "rs", "diff"][i] +
           "/" +
           id +
@@ -426,8 +389,6 @@
     selection.sort((a, b) =>
       k === "id"
         ? a.id - b.id
-        : k === "improvement"
-        ? b.improvement - a.improvement
         : Math.abs(b[k]) - Math.abs(a[k]) || a.id - b.id
     );
     el("count").textContent = selection.length + " found";
@@ -483,8 +444,5 @@
     if (e.key === "Escape") zoom(-1);
   };
   for (const id of ["find", "sort", "filter"]) el(id).oninput = update;
-  if (rows.every((r) => r.before)) {
-    el("sort").add(new Option("Largest improvement", "improvement"));
-  }
   update();
 </script>

@@ -10,11 +10,9 @@ import { fileURLToPath } from "node:url";
 process.chdir(fileURLToPath(new URL(".", import.meta.url)));
 const { seeds, block } = JSON.parse(fs.readFileSync("minted.json"));
 const width = 800;
-const legacy = process.argv.includes("--legacy");
-const out = !legacy ? "../target/compatibility-v0.2.0" : "../target/compatibility";
+const out = "../target/render-comparison";
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 const executable = process.platform === "win32" ? "qql-cli.exe" : "qql-cli";
-if (legacy && !process.env.QQL_LEGACY_BIN) throw Error("Set QQL_LEGACY_BIN to the 0.1.0 executable for --legacy");
 const jobs = Number(process.env.JOBS || 5);
 if (!Number.isInteger(jobs) || jobs < 1 || jobs > 16)
   throw Error("JOBS must be 1 to 16");
@@ -24,8 +22,8 @@ const vendor = resolve(
 );
 const js = fs.readFileSync(vendor + "/qql.min.js", "utf8"),
   p5 = fs.readFileSync(vendor + "/p5.min.js", "utf8");
-const source = legacy ? null : checkout();
-const rust = legacy ? process.env.QQL_LEGACY_BIN : buildCli();
+const source = checkout();
+const rust = buildCli();
 const browser = await chromium.launch({
   channel: "chrome",
   args: ["--disable-gpu"],
@@ -125,7 +123,7 @@ try {
   if (sha(fs.readFileSync(binary)) !== rustHash) throw Error("Renderer changed during run");
   fs.writeFileSync(
     out + "/run.json",
-    JSON.stringify({ config, block, rustHash, source, seeds, legacy }, null, 2)
+    JSON.stringify({ config, block, rustHash, source, seeds }, null, 2)
   );
 } finally {
   await browser.close();

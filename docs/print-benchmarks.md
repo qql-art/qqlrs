@@ -8,29 +8,21 @@ and should not be used to predict the average speedup across all mints.
 
 ## Render time in seconds
 
-Rust columns use `--chunks 2x4`. The 0.1.0 reference is commit `8648a90`
-and the 0.2.0 reference before optimization is `4da1871`.
-
-| QQL | JS | 0.1.0 | 0.2.0 before | 0.2.0 optimized |
-|---|---:|---:|---:|---:|
-| #237 | 7.00 | 2.25 | 2.18 | 2.13 |
-| #200 | 11.13 | 3.04 | 2.78 | 2.43 |
-| #198 | 8.40 | 1.84 | 1.65 | 1.40 |
-| #103 | 2.00 | 3.41 | 8.74 | 0.67 |
-| #248 | 2.57 | 2.03 | 2.51 | 0.91 |
-| #326 | 2.75 | 2.94 | 5.06 | 0.65 |
-| #284 | 6.74 | 3.30 | 3.53 | 1.48 |
-| #77 | 2.67 | 0.76 | 0.74 | 0.67 |
-| #219 | 2.61 | 1.00 | 1.02 | 0.73 |
-| #234 | 1.13 | 1.88 | 5.70 | 0.52 |
-| #5 | 5.15 | 1.28 | 1.11 | 0.95 |
-| #337 | 3.38 | 0.97 | 0.87 | 0.71 |
-| **Total** | **55.54** | **24.71** | **35.90** | **13.25** |
-
-For the same batch with one chunk, the Rust totals were 90.28, 79.82
-and 41.31 seconds respectively. Totals use unrounded measurements.
-Including PNG encoding and writing, the eight-chunk 0.2.0 batch went
-from 45.48 to 23.04 seconds.
+| QQL | JS | Rust | Rust with `--chunks 2x4` |
+|---|---:|---:|---:|
+| #237 | 7.00 | 3.81 | 2.13 |
+| #200 | 11.13 | 7.77 | 2.43 |
+| #198 | 8.40 | 6.23 | 1.40 |
+| #103 | 2.00 | 1.91 | 0.67 |
+| #248 | 2.57 | 2.17 | 0.91 |
+| #326 | 2.75 | 2.70 | 0.65 |
+| #284 | 6.74 | 5.90 | 1.48 |
+| #77 | 2.67 | 1.82 | 0.67 |
+| #219 | 2.61 | 1.87 | 0.73 |
+| #234 | 1.13 | 0.84 | 0.52 |
+| #5 | 5.15 | 3.79 | 0.95 |
+| #337 | 3.38 | 2.50 | 0.71 |
+| **Total** | 55.54 | 41.31 | 13.25 |
 
 ## Method
 
@@ -42,12 +34,11 @@ from 45.48 to 23.04 seconds.
   Each seed ran in a new page after warming up with #219 at width 800.
   Timing included the draw call and a one-pixel readback to flush the canvas.
 - Renderers ran serially. Each cell represents one timed run except for
-  optimized #103 and #234, where the median of three runs is shown.
+  Rust #103 and #234, where the median of three runs is shown.
   Small differences may be timing noise.
-- The harness checked the raw Rust pixel hashes and compared the encoded
-  PNGs byte for byte with the frozen 0.2.0 reference. All 12 matched in
-  both single and eight-chunk modes. This checks that optimization preserves
-  the renderer's output. JavaScript and 0.1.0 have different rasterization.
+- All 12 Rust images matched between single and eight-chunk runs.
+  The JavaScript timing is a performance reference. For pixel comparisons
+  with JavaScript, see the [compatibility suite](../compatibility/README.md).
 
 ## Repeat the native check
 

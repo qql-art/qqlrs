@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
-const path = process.argv[2] || "../target/compatibility-v0.2.0/index.html";
+const path = process.argv[2] || "../target/render-comparison/index.html";
 const browser = await chromium.launch({ channel: "chrome" });
 try {
   const page = await browser.newPage({
@@ -29,21 +29,6 @@ try {
       [...document.querySelectorAll("#art img")].map((img) => img.decode())
     )
   );
-  if (await page.locator("#toggle").isVisible()) {
-    await page.locator("#find").fill("210");
-    for (const mode of ["qqlrs 0.1.0", "qqlrs 0.2.0"]) {
-      await page.locator("#toggle").click();
-      assert.equal(await page.locator("figcaption").nth(1).innerText(), mode);
-      await page.evaluate(() => Promise.all(
-        [...document.querySelectorAll("#art img")].map((img) => img.decode())
-      ));
-    }
-    await page.locator("#find").fill("");
-    await page.selectOption("#sort","improvement");
-    await page.screenshot({ path: "../target/version-review.png" });
-  } else {
-    await page.screenshot({ path: "../target/review.png" });
-  }
   assert.deepEqual(errors, []);
   console.log(await page.locator("#summary").innerText());
 } finally {

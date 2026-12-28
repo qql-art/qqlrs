@@ -16,7 +16,8 @@ notable characteristics:
     this mode with single-threaded Rust and the original JavaScript renderer.
     At any resolution, the renderer computes flow field cells on demand,
     caches their steps, and advances up to eight independent flow lines in
-    turn. These optimizations work on a single core and require no flags.
+    turn. It places points in batches of up to 128 flow lines and releases
+    the collision grid before painting. These optimizations require no flags.
 
 -   **Features:** This implementation has some additional knobs and dials, for
     speed, quality, flexibility, and fun. See ["Features"][features] below.
@@ -33,9 +34,9 @@ an Apple M4 with 16 GB of memory, excluding PNG encoding.
 
 | Piece | JavaScript | qqlrs 0.2.0 | qqlrs 0.2.0 with `--chunks 2x4` |
 |---|---:|---:|---:|
-| [QQL #237][qql237] | 7.00 | 3.02 | 0.89 |
-| [QQL #200][qql200] | 11.13 | 8.78 | 1.83 |
-| [QQL #198][qql198] | 8.40 | 5.94 | 1.38 |
+| [QQL #237][qql237] | 7.00 | 2.46 | 0.84 |
+| [QQL #200][qql200] | 11.13 | 7.04 | 1.84 |
+| [QQL #198][qql198] | 8.40 | 5.83 | 1.26 |
 
 [QQL]: https://qql.art
 [@wchargin]: https://wchargin.com
@@ -49,7 +50,7 @@ an Apple M4 with 16 GB of memory, excluding PNG encoding.
 The QQL project and the original art algorithm were created by Tyler Hobbs and
 Dandelion Indigo Lee. The original Rust implementation was written by @wchargin.
 [@pixrenaissance](https://github.com/pixrenaissance/qqlrs) contributed
-the lazy flow field, batched collision and math routines, and faster
+the lazy flow field, collision and math optimizations, and faster
 hairline painting in 0.2.0.
 
 This repository is dual-licensed under Apache 2.0 and MIT terms.

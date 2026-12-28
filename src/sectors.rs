@@ -28,7 +28,9 @@ pub struct Sectors {
     fast_collisions: bool,
     ix: Indexer,
     iy: Indexer,
-    sectors: Box<[[Vec<Collider>; NUM_SECTORS]; NUM_SECTORS]>,
+    sectors: Box<[[Sector; NUM_SECTORS]; NUM_SECTORS]>,
+    /// The collider that was in the way last time, tried first next time.
+    last_hit: Option<Collider>,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -37,12 +39,84 @@ pub struct Collider {
     pub radius: f64,
 }
 
+const LANES: usize = 8;
+
+/// Rounded copies of a few colliders, to test them all at once.
+#[derive(Debug, Clone)]
+struct Block {
+    x: [f32; LANES],
+    y: [f32; LANES],
+    radius: [f32; LANES],
+}
+
+/// Colliders of one grid cell. A quick `f32` test with room for rounding picks the few that may be in
+/// the way, and only those get the real test.
+#[derive(Debug, Clone)]
+struct Sector {
+    all: Vec<Collider>,
+    blocks: Vec<Block>,
+}
+
+impl Sector {
+    const fn new() -> Self {
+        Sector {
+            all: Vec::new(),
+            blocks: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, c: Collider) {
+        let k = self.all.len() % LANES;
+        if k == 0 {
+            self.blocks.push(Block {
+                x: [0.0; LANES],
+                y: [0.0; LANES],
+                radius: [f32::NEG_INFINITY; LANES], // never close
+            });
+        }
+        let block = self.blocks.last_mut().unwrap();
+        block.x[k] = c.position.0 as f32;
+        block.y[k] = c.position.1 as f32;
+        block.radius[k] = c.radius as f32;
+        self.all.push(c);
+    }
+
+    #[inline]
+    fn find(&self, fast_collisions: bool, c: &Collider) -> Option<Collider> {
+        // Positions reach a few thousand, so `f32` is off by less than 0.001 and `ROOM` is ample.
+        const ROOM: f32 = 0.05;
+        let (x, y) = (c.position.0 as f32, c.position.1 as f32);
+        let radius = c.radius as f32 + ROOM;
+        for (b, block) in self.blocks.iter().enumerate() {
+            let mut close = [0u32; LANES];
+            let mut any = 0;
+            for k in 0..LANES {
+                let (dx, dy, r) = (block.x[k] - x, block.y[k] - y, block.radius[k] + radius);
+                close[k] = (r >= 0.0) as u32 & (dx * dx + dy * dy <= r * r) as u32;
+                any |= close[k];
+            }
+            if any == 0 {
+                continue;
+            }
+            for k in 0..LANES {
+                if close[k] != 0 {
+                    let other = &self.all[b * LANES + k];
+                    if collides(fast_collisions, c, other) {
+                        return Some(*other);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 impl Sectors {
     pub fn new(config: &Config, left: f64, right: f64, top: f64, bottom: f64) -> Self {
         let ix = Indexer::new(f64::min(left, right), f64::max(left, right));
         let iy = Indexer::new(f64::min(top, bottom), f64::max(top, bottom));
         let sectors = {
-            const EMPTY_SECTOR: Vec<Collider> = Vec::new();
+            const EMPTY_SECTOR: Sector = Sector::new();
             let vec_of_arrays = vec![[EMPTY_SECTOR; NUM_SECTORS]; NUM_SECTORS];
             let slice_of_arrays = vec_of_arrays.into_boxed_slice();
             slice_of_arrays.try_into().unwrap()
@@ -52,12 +126,28 @@ impl Sectors {
             ix,
             iy,
             sectors,
+            last_hit: None,
         }
     }
 
     /// Tests whether the given collider can be included in this sector grid without any
     /// collisions, and adds it if it can. Returns whether the collider was added.
     pub fn test_and_add(&mut self, collider: Collider) -> bool {
+        if let Some(other) = &self.last_hit {
+            // Neighbors on a flow line mostly run into the same collider. With this much overlap the two
+            // also share a sector, and rounding cannot change the answer.
+            let (dx, dy) = (
+                collider.position.0 - other.position.0,
+                collider.position.1 - other.position.1,
+            );
+            let radius = collider.radius + other.radius;
+            if collider.radius >= 0.0
+                && other.radius >= 0.0
+                && dx * dx + dy * dy < radius * radius - 1.0
+            {
+                return false;
+            }
+        }
         let Some(affected) = self.affected(&collider) else {
             // Colliders affecting no sectors never collide and don't need to be added to anything.
             // We can't actually iterate over this because colliders with very negative radii can
@@ -65,12 +155,16 @@ impl Sectors {
             return true;
         };
         let fast_collisions = self.fast_collisions;
-        for sector in self.sectors(&affected) {
-            for other in sector {
-                if collides(fast_collisions, &collider, other) {
-                    return false;
-                }
+        let mut hit = None;
+        'search: for sector in self.sectors(&affected) {
+            hit = sector.find(fast_collisions, &collider);
+            if hit.is_some() {
+                break 'search;
             }
+        }
+        if hit.is_some() {
+            self.last_hit = hit;
+            return false;
         }
         // OK: no collisions.
         for sector in self.sectors(&affected) {
@@ -99,7 +193,7 @@ impl Sectors {
         })
     }
 
-    fn sectors(&mut self, affected: &Affected) -> impl Iterator<Item = &mut Vec<Collider>> {
+    fn sectors(&mut self, affected: &Affected) -> impl Iterator<Item = &mut Sector> {
         let (x_min, x_max) = (*affected.xs.start(), *affected.xs.end());
         let (y_min, y_max) = (*affected.ys.start(), *affected.ys.end());
         self.sectors[x_min..=x_max]
@@ -147,4 +241,74 @@ fn collides_dist(c1: &Collider, c2: &Collider) -> bool {
         return true;
     }
     dist(p1, p2) <= radius
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The search without any shortcut, as in qqlrs 0.2.0.
+    struct Plain {
+        fast_collisions: bool,
+        cells: Vec<Vec<Collider>>,
+    }
+
+    impl Plain {
+        fn test_and_add(&mut self, sectors: &Sectors, c: Collider) -> bool {
+            let Some(affected) = sectors.affected(&c) else {
+                return true;
+            };
+            let cells: Vec<usize> = affected
+                .xs
+                .flat_map(|x| affected.ys.clone().map(move |y| x * NUM_SECTORS + y))
+                .collect();
+            let hit = |k: &usize| {
+                self.cells[*k]
+                    .iter()
+                    .any(|other| collides(self.fast_collisions, &c, other))
+            };
+            if cells.iter().any(hit) {
+                return false;
+            }
+            for k in cells {
+                self.cells[k].push(c);
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn shortcuts_do_not_change_collisions() {
+        for fast_collisions in [false, true] {
+            let config = Config {
+                fast_collisions,
+                ..Default::default()
+            };
+            let mut sectors = Sectors::new(&config, -100.0, 2100.0, -125.0, 2625.0);
+            let mut plain = Plain {
+                fast_collisions,
+                cells: vec![Vec::new(); NUM_SECTORS * NUM_SECTORS],
+            };
+            let mut rng = crate::rand::Rng::from_seed(b"sectors");
+            let mut added = 0;
+            for _ in 0..2_000 {
+                // Short walks like flow lines, some of them outside the grid, with a few negative radii.
+                let (mut x, mut y) = (rng.uniform(-300.0, 2300.0), rng.uniform(-300.0, 2800.0));
+                let (dx, dy) = (rng.uniform(-4.0, 4.0), rng.uniform(-4.0, 4.0));
+                let radius = *rng.wc(&[(3.0, 6), (12.5, 4), (60.0, 1), (-2.0, 1), (-90.0, 1)]);
+                for _ in 0..100 {
+                    let c = Collider {
+                        position: (x, y),
+                        radius,
+                    };
+                    let expected = plain.test_and_add(&sectors, c);
+                    assert_eq!(sectors.test_and_add(c), expected, "{c:?}");
+                    added += expected as usize;
+                    x += dx;
+                    y += dy;
+                }
+            }
+            assert!(added > 1_000 && added < 150_000, "{added} added");
+        }
+    }
 }

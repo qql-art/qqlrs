@@ -5,7 +5,7 @@ use raqote::{DrawOptions, DrawTarget, SolidSource, Source};
 use super::color::{ColorDb, ColorKey, ColorSpec};
 use super::config::{Animation, Config, FractionalViewport};
 use super::layouts::StartPointGroups;
-use super::math::{angle, cos, dist, modulo, pi, rescale, sin};
+use super::math::{angle, cos, dist, modulo, pi, rescale, sin, sqrt_all};
 use super::rand::Rng;
 use super::sectors::{Collider, Sectors};
 use super::traits::*;
@@ -537,43 +537,65 @@ impl ColorScheme {
     }
 }
 
+/// Upper bound on the number of disturbances; see `Disturbance::build`.
+const MAX_DISTURBANCES: usize = 60;
+
 // NOTE: This struct definition shadows the `traits::FlowField` enum.
+///
+/// Cells are computed lazily, when a flow line first enters them, because most pieces never visit the
+/// whole grid. Each cell caches the displacement of one flow line step instead of the angle.
 #[derive(Debug)]
-pub struct FlowField(pub Box<[[f64; FLOW_FIELD_ROWS]; FLOW_FIELD_COLS]>);
+pub struct FlowField {
+    base: Base,
+    disturbances: Vec<(Disturbance, [usize; 4])>,
+    /// `(step * cos(theta), step * sin(theta))` by cell; `(0.0, 0.0)` means "not computed yet".
+    steps: Vec<(f64, f64)>,
+}
+
+#[derive(Debug)]
+enum Base {
+    Constant(f64),
+    Circular { center: (f64, f64), rot: f64 },
+}
 
 impl FlowField {
     pub fn build(spec: &FlowFieldSpec, traits: &Traits, rng: &mut Rng) -> Self {
-        let mut ff = match spec {
-            FlowFieldSpec::Linear { default_theta } => Self::raw_linear(*default_theta),
+        let base = match spec {
+            FlowFieldSpec::Linear { default_theta } => Base::Constant(*default_theta),
             FlowFieldSpec::Radial {
                 circularity,
                 direction,
                 rotation,
                 default_theta: _,
-            } => Self::raw_circular(*circularity, *direction, *rotation, traits.version, rng),
+            } => Self::circular(*circularity, *direction, *rotation, traits.version, rng),
         };
-        let disturbances = Disturbance::build(traits, rng);
-        ff.adjust(&disturbances);
-        ff
+        let disturbances = Disturbance::build(traits, rng)
+            .into_iter()
+            .map(|d| {
+                let ((cx, cy), radius) = (d.center, d.radius);
+                let (min_x, max_x) = (cx - radius, cx + radius);
+                let (min_y, max_y) = (cy - radius, cy + radius);
+                let min_i = usize::max(0, ((min_x - LX) / SPC).floor() as usize);
+                let max_i = usize::min(FLOW_FIELD_COLS - 1, ((max_x - LX) / SPC).ceil() as usize);
+                let min_j = usize::max(0, ((min_y - TY) / SPC).floor() as usize);
+                let max_j = usize::min(FLOW_FIELD_ROWS - 1, ((max_y - TY) / SPC).ceil() as usize);
+                (d, [min_i, max_i, min_j, max_j])
+            })
+            .collect();
+        FlowField {
+            base,
+            disturbances,
+            steps: vec![(0.0, 0.0); FLOW_FIELD_COLS * FLOW_FIELD_ROWS],
+        }
     }
 
-    fn constant_flow_field(theta: f64) -> Box<[[f64; FLOW_FIELD_ROWS]; FLOW_FIELD_COLS]> {
-        let vec_of_arrays = vec![[theta; FLOW_FIELD_ROWS]; FLOW_FIELD_COLS];
-        let slice_of_arrays = vec_of_arrays.into_boxed_slice();
-        slice_of_arrays.try_into().unwrap()
-    }
-
-    fn raw_linear(default_theta: f64) -> Self {
-        FlowField(Self::constant_flow_field(default_theta))
-    }
-
-    fn raw_circular(
+    fn circular(
         circularity: f64,
         direction: Direction,
         rotation: Rotation,
         version: Version,
         rng: &mut Rng,
-    ) -> Self {
+    ) -> Base {
         let mut rot = circularity / 2.0;
         if let Direction::Out = direction {
             rot = 1.0 - rot;
@@ -582,8 +604,6 @@ impl FlowField {
             rot = 2.0 - rot;
         }
         rot = pi(rot);
-
-        let mut flow_points = Self::constant_flow_field(0.0);
 
         let cx = {
             let fst = rng.uniform(w(0.0), w(1.0));
@@ -620,47 +640,55 @@ impl FlowField {
             ])
         };
 
-        let mut x = LX;
-        for col in &mut *flow_points {
-            let mut y = TY;
-            for point in col {
-                let mut a = angle((x, y), (cx, cy));
+        Base::Circular {
+            center: (cx, cy),
+            rot,
+        }
+    }
+
+    fn theta(&self, i: usize, j: usize) -> f64 {
+        let point = (LX + SPC * i as f64, TY + SPC * j as f64);
+        let mut theta = match self.base {
+            Base::Constant(theta) => theta,
+            Base::Circular { center, rot } => {
+                let mut a = angle(point, center);
                 if a.is_nan() {
                     a = 0.0;
                 }
-                *point = a + rot;
-                y += SPC;
+                a + rot
             }
-            x += SPC;
+        };
+        let mut near = [0usize; MAX_DISTURBANCES];
+        let mut squares = [0.0f64; MAX_DISTURBANCES];
+        let mut n = 0;
+        for (k, (d, [min_i, max_i, min_j, max_j])) in self.disturbances.iter().enumerate() {
+            if i < *min_i || i > *max_i || j < *min_j || j > *max_j {
+                continue;
+            }
+            let (dx, dy) = (d.center.0 - point.0, d.center.1 - point.1);
+            near[n] = k;
+            squares[n] = dx * dx + dy * dy;
+            n += 1;
         }
-        FlowField(flow_points)
+        sqrt_all(&mut squares[..n]);
+        for (&k, &dist) in near[..n].iter().zip(&squares[..n]) {
+            let d = &self.disturbances[k].0;
+            theta += rescale(dist, (0.0, d.radius), (d.theta, 0.0));
+        }
+        theta
     }
 
-    fn adjust(&mut self, disturbances: &[Disturbance]) {
-        for d in disturbances {
-            let Disturbance {
-                center: (cx, cy),
-                theta,
-                radius,
-            } = d;
-            let (min_x, max_x) = (cx - radius, cx + radius);
-            let (min_y, max_y) = (cy - radius, cy + radius);
-
-            let min_i = usize::max(0, ((min_x - LX) / SPC).floor() as usize);
-            let max_i = usize::min(FLOW_FIELD_COLS - 1, ((max_x - LX) / SPC).ceil() as usize);
-            let min_j = usize::max(0, ((min_y - TY) / SPC).floor() as usize);
-            let max_j = usize::min(FLOW_FIELD_ROWS - 1, ((max_y - TY) / SPC).ceil() as usize);
-
-            for i in min_i..=max_i {
-                let x = LX + SPC * i as f64;
-                for j in min_j..=max_j {
-                    let y = TY + SPC * j as f64;
-                    let dist = dist((*cx, *cy), (x, y));
-                    let theta_adjust = rescale(dist, (0.0, *radius), (*theta, 0.0));
-                    self.0[i][j] += theta_adjust;
-                }
-            }
+    #[inline]
+    fn step(&mut self, i: usize, j: usize, step: f64) -> (f64, f64) {
+        let k = i * FLOW_FIELD_ROWS + j;
+        let known = self.steps[k];
+        if known != (0.0, 0.0) {
+            return known;
         }
+        let theta = self.theta(i, j);
+        let new = (step * cos(theta), step * sin(theta));
+        self.steps[k] = new;
+        new
     }
 }
 
@@ -723,7 +751,7 @@ type FlowLine = Vec<(f64, f64)>;
 
 impl GroupedFlowLines {
     pub fn build(
-        flow_field: FlowField,
+        mut flow_field: FlowField,
         ignore_flow_field: IgnoreFlowField,
         start_point_groups: StartPointGroups,
         rng: &mut Rng,
@@ -733,7 +761,7 @@ impl GroupedFlowLines {
             .0
             .into_iter()
             .map(|group| {
-                Self::build_group(group, curve_length, &flow_field, &ignore_flow_field, rng)
+                Self::build_group(group, curve_length, &mut flow_field, &ignore_flow_field, rng)
             })
             .collect::<Vec<FlowLineGroup>>();
         GroupedFlowLines(groups)
@@ -742,37 +770,76 @@ impl GroupedFlowLines {
     fn build_group(
         start_points: Vec<(f64, f64)>,
         curve_length: usize,
-        flow_field: &FlowField,
+        flow_field: &mut FlowField,
         ignore_flow_field: &IgnoreFlowField,
         rng: &mut Rng,
     ) -> FlowLineGroup {
         let ignore = rng.odds(ignore_flow_field.odds);
         let step = w(0.002);
-        start_points
-            .into_iter()
-            .map(|(mut x, mut y)| {
-                let mut curve: FlowLine = Vec::with_capacity(curve_length);
-                for _ in 0..curve_length {
-                    #[allow(clippy::manual_range_contains)]
-                    if x < LX || x >= RX || y < TY || y >= BY {
-                        // Terminate the flow line as it has exited the flow field boundary.
-                        curve.shrink_to_fit();
-                        break;
-                    }
-                    let xi = ((x - LX) / SPC).floor() as usize;
-                    let yi = ((y - TY) / SPC).floor() as usize;
-                    let theta = if ignore {
-                        ignore_flow_field.default_theta
-                    } else {
-                        flow_field.0[xi][yi]
-                    };
-                    curve.push((x, y));
-                    x += step * cos(theta);
-                    y += step * sin(theta);
-                }
-                curve
+        let constant = match flow_field.base {
+            _ if ignore => Some(ignore_flow_field.default_theta),
+            Base::Constant(theta) if flow_field.disturbances.is_empty() => Some(theta),
+            _ => None,
+        };
+        let constant = constant.map(|theta| (step * cos(theta), step * sin(theta)));
+        // Each step of a line depends on the previous one, so a single line leaves the CPU waiting.
+        // Lines are independent of each other: advance several in turn, and store them in order.
+        const LANES: usize = 8;
+        struct Lane {
+            line: usize,
+            x: f64,
+            y: f64,
+            curve: FlowLine,
+        }
+        let mut lines: FlowLineGroup = vec![Vec::new(); start_points.len()];
+        let mut waiting = start_points.into_iter().enumerate();
+        let mut next_lane = || {
+            waiting.next().map(|(line, (x, y))| Lane {
+                line,
+                x,
+                y,
+                curve: Vec::with_capacity(curve_length),
             })
-            .collect()
+        };
+        let mut lanes: Vec<Lane> = Vec::with_capacity(LANES);
+        while lanes.len() < LANES {
+            let Some(lane) = next_lane() else { break };
+            lanes.push(lane);
+        }
+        while !lanes.is_empty() {
+            let mut k = 0;
+            while k < lanes.len() {
+                let lane = &mut lanes[k];
+                let (x, y) = (lane.x, lane.y);
+                #[allow(clippy::manual_range_contains)]
+                if lane.curve.len() == curve_length || x < LX || x >= RX || y < TY || y >= BY {
+                    // The flow line is complete or has exited the flow field boundary.
+                    let mut curve = std::mem::take(&mut lane.curve);
+                    curve.shrink_to_fit();
+                    lines[lane.line] = curve;
+                    match next_lane() {
+                        Some(new) => lanes[k] = new,
+                        None => {
+                            lanes.swap_remove(k);
+                        }
+                    }
+                    continue;
+                }
+                // Not negative here, so the cast rounds down.
+                let xi = ((x - LX) / SPC) as usize;
+                let yi = ((y - TY) / SPC) as usize;
+                let (dx, dy) = if let Some(same) = constant {
+                    same
+                } else {
+                    flow_field.step(xi, yi, step)
+                };
+                lane.curve.push((x, y));
+                lane.x += dx;
+                lane.y += dy;
+                k += 1;
+            }
+        }
+        lines
     }
 }
 
@@ -1000,14 +1067,14 @@ impl Points {
             rng,
         );
 
+        let mut multiplier = spacing_spec.multiplier;
+        if scale > w(0.015) {
+            multiplier = multiplier.max(1.02);
+        }
+        let spacing_radius = f64::max(scale * multiplier + spacing_spec.constant, scale * 0.75);
+
         for flow_line in group {
             for (x, y) in flow_line {
-                let mut multiplier = spacing_spec.multiplier;
-                if scale > w(0.015) {
-                    multiplier = multiplier.max(1.02);
-                }
-                let spacing_radius =
-                    f64::max(scale * multiplier + spacing_spec.constant, scale * 0.75);
                 if !margin_checker.in_bounds((x, y), spacing_radius) {
                     continue;
                 }
@@ -1495,15 +1562,20 @@ fn paint_normal_points<PM: PaintMode>(
         let (x, y) = p.position;
 
         // splatter is much more likely closer to the splatter center
-        let splatter_odds_adjustment = f64::powf(
-            rescale(
-                dist(p.position, color_scheme.splatter_center),
-                (0.0, w(1.4)),
-                (1.0, 0.0),
-            ),
-            2.5,
-        );
-        if rng.odds(color_scheme.splatter_odds * splatter_odds_adjustment) {
+        let splatter_odds = if color_scheme.splatter_odds == 0.0 {
+            0.0 // skip the distance; the random draw below still happens
+        } else {
+            let adjustment = f64::powf(
+                rescale(
+                    dist(p.position, color_scheme.splatter_center),
+                    (0.0, w(1.4)),
+                    (1.0, 0.0),
+                ),
+                2.5,
+            );
+            color_scheme.splatter_odds * adjustment
+        };
+        if rng.odds(splatter_odds) {
             splatter_points.push(p.clone());
         }
         if let Some((xoff, yoff)) = stack_offset.0 {
@@ -1633,13 +1705,23 @@ fn draw_messy_circle<PM: PaintMode>(
     };
     let num_rounds = (thickness / num_rounds_divisor).max(1.0);
 
+    // The same for every round.
+    let variance_ratio = variance_adjust * rescale(thickness, (w(0.001), w(0.04)), (0.08, 0.03));
+    let base_position_variance = variance_adjust * w(0.0015).min(thickness * variance_ratio);
+    let base_thickness_variance = rescale(thickness, (w(0.001), w(0.04)), (0.25, 1.1));
+    let mean_thickness = if thickness > w(0.02) {
+        rescale(thickness, (w(0.02), w(0.04)), (w(0.0007), w(0.00073)))
+    } else if thickness > w(0.006) {
+        rescale(thickness, (w(0.006), w(0.02)), (w(0.0005), w(0.0007)))
+    } else {
+        rescale(thickness, (w(0.001), w(0.006)), (w(0.0001), w(0.0005)))
+    };
+
     // JS uses the fractional count as its interpolation denominator, even
     // though the loop still consumes ceil(num_rounds) sets of random draws.
     for i in 0..num_rounds.ceil() as usize {
         let r = rescale(i as f64, (0.0, num_rounds), (r, r - thickness));
-        let variance_ratio =
-            variance_adjust * rescale(thickness, (w(0.001), w(0.04)), (0.08, 0.03));
-        let mut position_variance = variance_adjust * w(0.0015).min(thickness * variance_ratio);
+        let mut position_variance = base_position_variance;
         let mut thickness_variance_multiplier = 1.0;
         if i < 5 {
             position_variance *= 1.5;
@@ -1650,15 +1732,8 @@ fn draw_messy_circle<PM: PaintMode>(
             rng.gauss(y, position_variance),
         );
 
-        let mean_thickness = if thickness > w(0.02) {
-            rescale(thickness, (w(0.02), w(0.04)), (w(0.0007), w(0.00073)))
-        } else if thickness > w(0.006) {
-            rescale(thickness, (w(0.006), w(0.02)), (w(0.0005), w(0.0007)))
-        } else {
-            rescale(thickness, (w(0.001), w(0.006)), (w(0.0001), w(0.0005)))
-        };
         let thickness_variance_factor =
-            thickness_variance_multiplier * rescale(thickness, (w(0.001), w(0.04)), (0.25, 1.1));
+            thickness_variance_multiplier * base_thickness_variance;
         let mut single_line_variance = mean_thickness * thickness_variance_factor;
         if r < w(0.002) {
             single_line_variance = mean_thickness * 0.1;

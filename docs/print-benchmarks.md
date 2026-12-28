@@ -10,32 +10,34 @@ and should not be used to predict the average speedup across all mints.
 
 | QQL | JS | Rust | Rust with `--chunks 2x4` |
 |---|---:|---:|---:|
-| #237 | 7.00 | 3.81 | 2.13 |
-| #200 | 11.13 | 7.77 | 2.43 |
-| #198 | 8.40 | 6.23 | 1.40 |
-| #103 | 2.00 | 1.91 | 0.67 |
-| #248 | 2.57 | 2.17 | 0.91 |
-| #326 | 2.75 | 2.70 | 0.65 |
-| #284 | 6.74 | 5.90 | 1.48 |
-| #77 | 2.67 | 1.82 | 0.67 |
-| #219 | 2.61 | 1.87 | 0.73 |
-| #234 | 1.13 | 0.84 | 0.52 |
-| #5 | 5.15 | 3.79 | 0.95 |
-| #337 | 3.38 | 2.50 | 0.71 |
-| **Total** | 55.54 | 41.31 | 13.25 |
+| #237 | 7.00 | 3.02 | 0.89 |
+| #200 | 11.13 | 8.78 | 1.83 |
+| #198 | 8.40 | 5.94 | 1.38 |
+| #103 | 2.00 | 1.84 | 0.59 |
+| #248 | 2.57 | 1.68 | 0.45 |
+| #326 | 2.75 | 2.52 | 0.57 |
+| #284 | 6.74 | 5.40 | 1.15 |
+| #77 | 2.67 | 1.51 | 0.42 |
+| #219 | 2.61 | 1.48 | 0.47 |
+| #234 | 1.13 | 0.61 | 0.31 |
+| #5 | 5.15 | 3.49 | 0.85 |
+| #337 | 3.38 | 2.30 | 0.67 |
+| **Total** | 55.54 | 38.58 | 9.58 |
 
 ## Method
 
 - Apple M4 with 16 GB RAM, macOS arm64, Rust 1.89 release builds. Each
   native run started a new process. The timer started before loading
-  the color database and stopped at the final frame callback.
-- The JS reference used the [compatibility suite](../compatibility/README.md)
+  the color database and stopped when drawing returned.
+- The earlier JS reference run used the [compatibility suite](../compatibility/README.md)
   vendor scripts in headless Chrome 159 with GPU acceleration disabled.
   Each seed ran in a new page after warming up with #219 at width 800.
   Timing included the draw call and a one-pixel readback to flush the canvas.
-- Renderers ran serially. Each cell represents one timed run except for
-  Rust #103 and #234, where the median of three runs is shown.
-  Small differences may be timing noise.
+- Each cell represents one timed run. The Rust runs used commit
+  `3a63043` and ran serially. Totals use unrounded times. Small
+  differences may be timing noise. Single-chunk #200 was unusually slow
+  in this batch. Two follow-up runs took 7.03 s and 7.02 s. The table
+  retains the original measurement.
 - All 12 Rust images matched between single and eight-chunk runs.
   The JavaScript timing is a performance reference. For pixel comparisons
   with JavaScript, see the [compatibility suite](../compatibility/README.md).

@@ -14,6 +14,9 @@ notable characteristics:
 -   **Performance:** Split a single print across multiple CPU cores with
     `--chunks 2x4`. The [print benchmark](docs/print-benchmarks.md) compares
     this mode with single-threaded Rust and the original JavaScript renderer.
+    At any resolution, the renderer computes flow field cells on demand,
+    caches their steps, and advances up to eight independent flow lines in
+    turn. These optimizations work on a single core and require no flags.
 
 -   **Features:** This implementation has some additional knobs and dials, for
     speed, quality, flexibility, and fun. See ["Features"][features] below.
@@ -30,9 +33,9 @@ an Apple M4 with 16 GB of memory, excluding PNG encoding.
 
 | Piece | JavaScript | qqlrs 0.2.0 | qqlrs 0.2.0 with `--chunks 2x4` |
 |---|---:|---:|---:|
-| [QQL #237][qql237] | 7.00 | 3.81 | 2.13 |
-| [QQL #200][qql200] | 11.13 | 7.77 | 2.43 |
-| [QQL #198][qql198] | 8.40 | 6.23 | 1.40 |
+| [QQL #237][qql237] | 7.00 | 3.02 | 0.89 |
+| [QQL #200][qql200] | 11.13 | 8.78 | 1.83 |
+| [QQL #198][qql198] | 8.40 | 5.94 | 1.38 |
 
 [QQL]: https://qql.art
 [@wchargin]: https://wchargin.com
@@ -44,7 +47,10 @@ an Apple M4 with 16 GB of memory, excluding PNG encoding.
 ## Attribution
 
 The QQL project and the original art algorithm were created by Tyler Hobbs and
-Dandelion Indigo Lee. This implementation was written by @wchargin.
+Dandelion Indigo Lee. The original Rust implementation was written by @wchargin.
+[@pixrenaissance](https://github.com/pixrenaissance/qqlrs) contributed
+the lazy flow field, batched collision and math routines, and faster
+hairline painting in 0.2.0.
 
 This repository is dual-licensed under Apache 2.0 and MIT terms.
 The rasterizer includes code adapted from Skia. See [LICENSE-SKIA](LICENSE-SKIA)

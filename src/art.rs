@@ -7,13 +7,15 @@ use super::config::{Animation, Config, FractionalViewport};
 use super::layouts::StartPointGroups;
 use super::math::{angle, cos, dist, modulo, pi, rescale, sin, sqrt_all};
 use super::rand::Rng;
-use super::sectors::{Collider, Sectors};
+use super::sectors::{Collider, PointGrid, Sectors};
 use super::traits::*;
 
 mod colors_used;
 mod hairline;
+mod points;
 mod wide;
 pub use colors_used::ColorsUsed;
+use points::PaintPoint;
 
 // Use a constant width and height for all of our calculations to avoid
 // float-precision based differences across different window sizes.
@@ -787,47 +789,61 @@ pub struct GroupedFlowLines(pub Vec<FlowLineGroup>);
 type FlowLineGroup = Vec<FlowLine>;
 type FlowLine = Vec<(f64, f64)>;
 
+struct FlowGroup {
+    starts: Vec<(f64, f64)>,
+    ignore: bool,
+}
+
+// Consume every group's random choice before placing the first point.
+// Tracing itself draws no entropy, so it can be interleaved with placement.
+fn plan_lines(
+    starts: StartPointGroups,
+    spec: IgnoreFlowField,
+    rng: &mut Rng,
+) -> (usize, Vec<FlowGroup>) {
+    let length = *rng.choice(&[500, 650, 850]);
+    let groups = starts
+        .0
+        .into_iter()
+        .map(|starts| FlowGroup {
+            starts,
+            ignore: rng.odds(spec.odds),
+        })
+        .collect();
+    (length, groups)
+}
+
 impl GroupedFlowLines {
     pub fn build(
-        flow_field: FlowField,
+        mut flow_field: FlowField,
         ignore_flow_field: IgnoreFlowField,
         start_point_groups: StartPointGroups,
         rng: &mut Rng,
     ) -> Self {
-        Self::trace(flow_field, ignore_flow_field, start_point_groups, rng)
-    }
-
-    fn trace(
-        mut flow_field: impl FlowSteps,
-        ignore_flow_field: IgnoreFlowField,
-        start_point_groups: StartPointGroups,
-        rng: &mut Rng,
-    ) -> Self {
-        let curve_length = *rng.choice(&[500, 650, 850]);
-        let groups = start_point_groups
-            .0
-            .into_iter()
-            .map(|group| {
-                Self::build_group(
-                    group,
-                    curve_length,
-                    &mut flow_field,
-                    &ignore_flow_field,
-                    rng,
-                )
-            })
-            .collect::<Vec<FlowLineGroup>>();
-        GroupedFlowLines(groups)
+        let (length, groups) = plan_lines(start_point_groups, ignore_flow_field, rng);
+        Self(
+            groups
+                .into_iter()
+                .map(|g| {
+                    Self::build_group(
+                        &g.starts,
+                        length,
+                        &mut flow_field,
+                        &ignore_flow_field,
+                        g.ignore,
+                    )
+                })
+                .collect(),
+        )
     }
 
     fn build_group(
-        start_points: Vec<(f64, f64)>,
+        start_points: &[(f64, f64)],
         curve_length: usize,
         flow_field: &mut impl FlowSteps,
         ignore_flow_field: &IgnoreFlowField,
-        rng: &mut Rng,
+        ignore: bool,
     ) -> FlowLineGroup {
-        let ignore = rng.odds(ignore_flow_field.odds);
         let step = w(0.002);
         let constant = if ignore {
             Some(ignore_flow_field.default_theta)
@@ -845,7 +861,7 @@ impl GroupedFlowLines {
             curve: FlowLine,
         }
         let mut lines: FlowLineGroup = vec![Vec::new(); start_points.len()];
-        let mut waiting = start_points.into_iter().enumerate();
+        let mut waiting = start_points.iter().copied().enumerate();
         let mut next_lane = || {
             waiting.next().map(|(line, (x, y))| Lane {
                 line,
@@ -896,13 +912,13 @@ impl GroupedFlowLines {
     }
 }
 
-fn build_sectors(config: &Config) -> Sectors {
+fn build_sectors(config: &Config) -> PointGrid {
     const CHECK_MARGIN: f64 = 0.05;
     const CHECK_LEFT: f64 = -VIRTUAL_W * CHECK_MARGIN;
     const CHECK_RIGHT: f64 = VIRTUAL_W + VIRTUAL_W * CHECK_MARGIN;
     const CHECK_TOP: f64 = -VIRTUAL_H * CHECK_MARGIN;
     const CHECK_BOTTOM: f64 = VIRTUAL_H + VIRTUAL_H * CHECK_MARGIN;
-    Sectors::new(config, CHECK_LEFT, CHECK_RIGHT, CHECK_TOP, CHECK_BOTTOM)
+    PointGrid::new(config, CHECK_LEFT, CHECK_RIGHT, CHECK_TOP, CHECK_BOTTOM)
 }
 
 #[derive(Debug)]
@@ -951,7 +967,7 @@ pub struct Point {
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct Hsb(pub f64, pub f64, pub f64);
 
-pub struct Points(Vec<Point>);
+pub struct Points(points::Storage);
 pub struct GroupSizes(Vec<usize>);
 
 impl Hsb {
@@ -993,7 +1009,7 @@ impl Rgb {
     }
 }
 
-impl Point {
+impl PaintPoint {
     fn num_drawn_rings(&self) -> RingCount {
         let natural_rings = self.bullseye.rings;
         // TODO(wchargin): Simplify under the assumption that `natural_rings` starts as 1, 2, 3, or 7.
@@ -1034,6 +1050,37 @@ impl Points {
         colors_used: &mut ColorsUsed,
         rng: &mut Rng,
     ) -> (Points, GroupSizes) {
+        Self::place(
+            traits,
+            color_db,
+            grouped_flow_lines.0.into_iter(),
+            |group, emit| group.into_iter().for_each(emit),
+            color_scheme,
+            color_change_odds,
+            spacing_spec,
+            bullseye_generator,
+            scale_generator,
+            |c, _| sectors.test_and_add(c),
+            colors_used,
+            rng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place<G>(
+        traits: &Traits,
+        color_db: &ColorDb,
+        groups: impl ExactSizeIterator<Item = G>,
+        mut visit: impl FnMut(G, &mut dyn FnMut(FlowLine)),
+        color_scheme: &ColorScheme,
+        color_change_odds: &ColorChangeOdds,
+        spacing_spec: &SpacingSpec,
+        bullseye_generator: &mut BullseyeGenerator,
+        scale_generator: &mut ScaleGenerator,
+        mut accept: impl FnMut(Collider, &points::Storage) -> bool,
+        colors_used: &mut ColorsUsed,
+        rng: &mut Rng,
+    ) -> (Points, GroupSizes) {
         fn random_idx(len: usize, rng: &mut Rng) -> usize {
             rng.uniform(0.0, len as f64) as usize
         }
@@ -1043,9 +1090,9 @@ impl Points {
 
         let margin_checker = MarginChecker::from_traits(traits);
 
-        let mut all_points = Vec::new();
-        let mut group_sizes = Vec::with_capacity(grouped_flow_lines.0.len());
-        for group in grouped_flow_lines.0 {
+        let mut all_points = points::Storage::default();
+        let mut group_sizes = Vec::with_capacity(groups.len());
+        for group in groups {
             if rng.odds(color_change_odds.group) {
                 primary_color_idx =
                     pick_next_color(&color_scheme.primary_seq, primary_color_idx, rng);
@@ -1057,7 +1104,7 @@ impl Points {
             Self::build_group(
                 &mut all_points,
                 color_db,
-                group,
+                |emit| visit(group, emit),
                 color_scheme,
                 primary_color_idx,
                 secondary_color_idx,
@@ -1066,7 +1113,7 @@ impl Points {
                 bullseye_generator,
                 base_bullseye_spec,
                 scale_generator,
-                sectors,
+                &mut accept,
                 &margin_checker,
                 colors_used,
                 rng,
@@ -1079,9 +1126,9 @@ impl Points {
 
     #[allow(clippy::too_many_arguments)]
     fn build_group(
-        dest: &mut Vec<Point>,
+        dest: &mut points::Storage,
         color_db: &ColorDb,
-        group: FlowLineGroup,
+        visit: impl FnOnce(&mut dyn FnMut(FlowLine)),
         color_scheme: &ColorScheme,
         mut primary_color_idx: usize,
         mut secondary_color_idx: usize,
@@ -1090,7 +1137,7 @@ impl Points {
         bullseye_generator: &mut BullseyeGenerator,
         mut bullseye: Bullseye,
         scale_generator: &mut ScaleGenerator,
-        sectors: &mut Sectors,
+        accept: &mut impl FnMut(Collider, &points::Storage) -> bool,
         margin_checker: &MarginChecker,
         colors_used: &mut ColorsUsed,
         rng: &mut Rng,
@@ -1126,26 +1173,32 @@ impl Points {
         }
         let spacing_radius = f64::max(scale * multiplier + spacing_spec.constant, scale * 0.75);
 
-        for flow_line in group {
+        visit(&mut |flow_line| {
             for (x, y) in flow_line {
                 if !margin_checker.in_bounds((x, y), spacing_radius) {
                     continue;
                 }
-                if !sectors.test_and_add(Collider {
-                    position: (x, y),
-                    radius: spacing_radius,
-                }) {
+                if !accept(
+                    Collider {
+                        position: (x, y),
+                        radius: spacing_radius,
+                    },
+                    dest,
+                ) {
                     continue;
                 }
                 primary_color = perturb_color(primary_color, primary_color_spec, rng);
                 secondary_color = perturb_color(secondary_color, secondary_color_spec, rng);
-                dest.push(Point {
-                    position: (x, y),
-                    scale,
-                    primary_color,
-                    secondary_color,
-                    bullseye,
-                })
+                dest.push(
+                    Point {
+                        position: (x, y),
+                        scale,
+                        primary_color,
+                        secondary_color,
+                        bullseye,
+                    },
+                    spacing_radius,
+                )
             }
 
             // For the next line/dot-sequence, potentially change the color and scale
@@ -1165,7 +1218,7 @@ impl Points {
                     .color(color_scheme.secondary_seq[secondary_color_idx])
                     .expect("invalid color");
             }
-        }
+        });
     }
 }
 
@@ -1204,14 +1257,6 @@ fn perturb_color(color: Hsb, spec: &ColorSpec, rng: &mut Rng) -> Hsb {
         .gauss(color.2, spec.bright_variance)
         .clamp(spec.bright_min, spec.bright_max);
     Hsb(hue, sat, bright)
-}
-
-fn adjust_draw_radius(config: &Config, points: &mut [Point]) {
-    if config.inflate_draw_radius {
-        for p in points {
-            p.scale = p.scale.max(w(0.00041));
-        }
-    }
 }
 
 /// For [`ColorMode::Stacked`] pieces, this is `Some((dx, dy))`; for other pieces, this is `None`.
@@ -1382,7 +1427,7 @@ use paint_mode::PaintMode;
 /// may generate splatter points, and the caller must specify what to do with those.
 enum NormalPoints<'a> {
     Some {
-        points: &'a [Point],
+        points: points::Slice<'a>,
         splatter_sink: SplatterSink<'a>,
     },
     None,
@@ -1395,7 +1440,7 @@ enum SplatterSink<'a> {
     Immediate,
     /// Any generated splatter points should be pushed into a queue to be rendered later (for
     /// incremental rendering).
-    Deferred(&'a mut Vec<Point>),
+    Deferred(&'a mut Vec<PaintPoint>),
     /// Any generated splatter points should be ignored; entropy will not be consumed to compute
     /// their positions and they will not be drawn. This is equivalent to using `Deferred(_)` into
     /// a buffer that is dropped after the render completes.
@@ -1411,7 +1456,7 @@ fn render<PM: PaintMode>(
     config: &Config,
     stack_offset: &StackOffset,
     mut normal_points: NormalPoints<'_>,
-    extra_splatter_points: &[Point],
+    extra_splatter_points: &[PaintPoint],
     color_scheme: &ColorScheme,
     colors_used: &mut ColorsUsed,
     rng: &mut Rng,
@@ -1448,13 +1493,17 @@ fn render<PM: PaintMode>(
     };
 
     // Pull some `Sync` values off `normal_points`, just the bits that worker threads need.
-    let (normal_points_slice, splatter_sink_immediate): (&[Point], bool) = match normal_points {
-        NormalPoints::Some {
-            points,
-            ref splatter_sink,
-        } => (points, matches!(splatter_sink, SplatterSink::Immediate)),
-        NormalPoints::None => (&[], false),
-    };
+    let (normal_points_slice, splatter_sink_immediate): (Option<points::Slice>, bool) =
+        match normal_points {
+            NormalPoints::Some {
+                points,
+                ref splatter_sink,
+            } => (
+                Some(points),
+                matches!(splatter_sink, SplatterSink::Immediate),
+            ),
+            NormalPoints::None => (None, false),
+        };
 
     struct Output<PM: PaintMode> {
         left_px: i32,
@@ -1462,7 +1511,7 @@ fn render<PM: PaintMode>(
         // `DrawTarget` is `!Send`, so we break it down into its components.
         dt_components: PM::Components,
         colors_used: ColorsUsed,
-        splatter_points: Vec<Point>,
+        splatter_points: Vec<PaintPoint>,
         rng: Rng,
     }
     let process_chunk = |x: u32, y: u32, mut rng: Rng| -> Output<PM> {
@@ -1534,7 +1583,7 @@ fn render<PM: PaintMode>(
             rng,
         }
     };
-    let mut process_splatters = |new_splatters: &[Point]| match &mut normal_points {
+    let mut process_splatters = |new_splatters: &[PaintPoint]| match &mut normal_points {
         NormalPoints::None => (),
         NormalPoints::Some { splatter_sink, .. } => match splatter_sink {
             SplatterSink::Immediate => assert!(new_splatters.is_empty()),
@@ -1604,14 +1653,17 @@ fn render<PM: PaintMode>(
 fn paint_normal_points<PM: PaintMode>(
     pctx: &mut PaintCtx<PM>,
     traits: &Traits,
-    points: &[Point],
+    points: Option<points::Slice>,
     stack_offset: &StackOffset,
     color_scheme: &ColorScheme,
-    splatter_points: &mut Vec<Point>,
+    splatter_points: &mut Vec<PaintPoint>,
     rng: &mut Rng,
 ) {
     let is_zebra = matches!(traits.color_mode, ColorMode::Zebra);
-    for p in points {
+    let Some(points) = points else {
+        return;
+    };
+    for mut p in points.iter() {
         let (x, y) = p.position;
 
         // splatter is much more likely closer to the splatter center
@@ -1629,37 +1681,34 @@ fn paint_normal_points<PM: PaintMode>(
             color_scheme.splatter_odds * adjustment
         };
         if rng.odds(splatter_odds) {
-            splatter_points.push(p.clone());
+            splatter_points.push(p);
         }
         if let Some((xoff, yoff)) = stack_offset.0 {
             draw_ring_dot(
-                &Point {
+                &PaintPoint {
                     position: (x + xoff, y + yoff),
                     primary_color: p.secondary_color,
                     bullseye: Bullseye {
                         density: p.bullseye.density * rng.gauss(0.99, 0.03),
                         rings: p.bullseye.rings,
                     },
-                    ..p.clone()
+                    ..p
                 },
                 pctx,
                 rng,
             );
         }
-        if is_zebra {
-            draw_ring_dot(p, pctx, rng);
-        } else {
-            let mut p = p.clone();
+        if !is_zebra {
             p.secondary_color = p.primary_color;
-            draw_ring_dot(&p, pctx, rng);
         }
+        draw_ring_dot(&p, pctx, rng);
     }
 }
 
 fn paint_splatter_points<PM: PaintMode>(
     pctx: &mut PaintCtx<PM>,
     color_db: &ColorDb,
-    splatter_points: &[Point],
+    splatter_points: &[PaintPoint],
     color_scheme: &ColorScheme,
     colors_used: &mut ColorsUsed,
     rng: &mut Rng,
@@ -1672,15 +1721,14 @@ fn paint_splatter_points<PM: PaintMode>(
             colors_used,
             rng,
         );
-        let mut p = p.clone();
-        p.primary_color = final_color;
-        p.secondary_color = final_color;
+        let mut p = *p;
+        p.recolor(final_color);
         p.bullseye.density = f64::max(0.17, p.bullseye.density * 0.7);
         draw_ring_dot(&p, pctx, rng);
     }
 }
 
-fn draw_ring_dot<PM: PaintMode>(pt: &Point, pctx: &mut PaintCtx<PM>, rng: &mut Rng) {
+fn draw_ring_dot<PM: PaintMode>(pt: &PaintPoint, pctx: &mut PaintCtx<PM>, rng: &mut Rng) {
     let num_rings = pt.num_drawn_rings();
     let band_step = pt.scale / num_rings as f64;
 
@@ -1698,11 +1746,7 @@ fn draw_ring_dot<PM: PaintMode>(pt: &Point, pctx: &mut PaintCtx<PM>, rng: &mut R
     let mut band_num = 0;
     let mut r = pt.scale;
     while r > w(0.0004) {
-        let color = if band_num % 2 == 0 {
-            pt.primary_color
-        } else {
-            pt.secondary_color
-        };
+        let color = pt.source(band_num);
         band_num += 1;
 
         let band_center_x = rng.gauss(pt.position.0, w(0.0005).min(r * position_variance));
@@ -1741,12 +1785,10 @@ fn draw_messy_circle<PM: PaintMode>(
     r: f64,
     thickness: f64,
     variance_adjust: f64,
-    color: Hsb,
+    source: SolidSource,
     pctx: &mut PaintCtx<PM>,
     rng: &mut Rng,
 ) {
-    let source = color.to_rgb().to_solid_source();
-
     let num_rounds_divisor = if thickness > w(0.02) {
         rescale(thickness, (w(0.02), w(0.04)), (w(0.00021), w(0.00022)))
     } else if thickness > w(0.006) {
@@ -1903,36 +1945,59 @@ pub fn draw<F: FnMut(Frame)>(
     let mut bullseye_generator = BullseyeGenerator::from_traits(&traits, &mut rng);
     let color_scheme = ColorScheme::from_traits(&traits, color_db, &mut rng);
 
-    let flow_field = LazyFlowField::build(&flow_field_spec, &traits, &mut rng);
+    let mut flow_field = LazyFlowField::build(&flow_field_spec, &traits, &mut rng);
     eprintln!("built flow field");
     let ignore_flow_field = IgnoreFlowField::build(&flow_field_spec, &mut rng);
     let start_points = StartPointGroups::build(traits.structure, &mut rng);
 
-    let grouped_flow_lines =
-        GroupedFlowLines::trace(flow_field, ignore_flow_field, start_points, &mut rng);
-    let mut sectors: Sectors = build_sectors(config);
+    let (curve_length, groups) = plan_lines(start_points, ignore_flow_field, &mut rng);
+    let mut sectors = build_sectors(config);
     let mut colors_used = ColorsUsed::new();
-    let (mut points, group_sizes) = Points::build(
+    let (mut points, group_sizes) = Points::place(
         &traits,
         color_db,
-        grouped_flow_lines,
+        groups.into_iter(),
+        |group, emit| {
+            // Bound temporary curves without splitting logical groups or
+            // changing their per-group color, scale and animation boundaries.
+            const BATCH: usize = 128;
+            for batch in group.starts.chunks(BATCH) {
+                for line in GroupedFlowLines::build_group(
+                    batch,
+                    curve_length,
+                    &mut flow_field,
+                    &ignore_flow_field,
+                    group.ignore,
+                ) {
+                    emit(line);
+                }
+            }
+        },
         &color_scheme,
         &color_change_odds,
         &spacing_spec,
         &mut bullseye_generator,
         &mut scale_generator,
-        &mut sectors,
+        |c, points| {
+            sectors.test_and_add(c, points.len().try_into().expect("too many points"), |id| {
+                points.collider(id)
+            })
+        },
         &mut colors_used,
         &mut rng,
     );
+    drop(flow_field);
+    drop(sectors);
     eprintln!("laid out points");
     let num_points = points.0.len();
     let mut ring_counts_used = BTreeMap::new();
-    for pt in &points.0 {
+    for pt in points.0.slice().iter() {
         *ring_counts_used.entry(pt.num_drawn_rings()).or_default() += 1;
     }
 
-    let () = adjust_draw_radius(config, points.0.as_mut_slice());
+    if config.inflate_draw_radius {
+        points.0.inflate(w(0.00041));
+    }
     let stack_offset = StackOffset::build(&traits, &mut rng);
 
     let batch_sizes = match config.animate {
@@ -1959,7 +2024,7 @@ pub fn draw<F: FnMut(Frame)>(
                 config,
                 &stack_offset,
                 NormalPoints::Some {
-                    points: points.0.as_slice(),
+                    points: points.0.slice(),
                     splatter_sink: SplatterSink::Immediate,
                 },
                 &[], // no extra splatter points
@@ -2024,7 +2089,7 @@ pub fn draw<F: FnMut(Frame)>(
                     config,
                     &stack_offset,
                     NormalPoints::Some {
-                        points: points.0.as_slice(),
+                        points: points.0.slice(),
                         splatter_sink: SplatterSink::Ignored,
                     },
                     &[], // no extra splatter points
@@ -2051,7 +2116,7 @@ pub fn draw<F: FnMut(Frame)>(
             };
             emit(&fb);
             let mut splatters = Vec::new();
-            let mut points = points.0.as_slice();
+            let mut points = points.0.slice();
             let batches = batch_sizes.len();
             for (index, size) in batch_sizes.into_iter().enumerate() {
                 let (batch, rest) = points.split_at(size);

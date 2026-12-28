@@ -540,12 +540,41 @@ impl ColorScheme {
 /// Upper bound on the number of disturbances; see `Disturbance::build`.
 const MAX_DISTURBANCES: usize = 60;
 
-// NOTE: This struct definition shadows the `traits::FlowField` enum.
-///
+/// Editable grid of angles for callers that build their own flow lines.
+#[derive(Debug)]
+pub struct FlowField(pub Box<[[f64; FLOW_FIELD_ROWS]; FLOW_FIELD_COLS]>);
+
+impl FlowField {
+    pub fn build(spec: &FlowFieldSpec, traits: &Traits, rng: &mut Rng) -> Self {
+        let field = LazyFlowField::build(spec, traits, rng);
+        let mut grid = vec![[0.0; FLOW_FIELD_ROWS]; FLOW_FIELD_COLS];
+        for (i, column) in grid.iter_mut().enumerate() {
+            for (j, angle) in column.iter_mut().enumerate() {
+                *angle = field.theta(i, j);
+            }
+        }
+        Self(grid.into_boxed_slice().try_into().unwrap())
+    }
+}
+
+trait FlowSteps {
+    fn constant_angle(&self) -> Option<f64> {
+        None
+    }
+    fn step(&mut self, i: usize, j: usize, step: f64) -> (f64, f64);
+}
+
+impl FlowSteps for FlowField {
+    fn step(&mut self, i: usize, j: usize, step: f64) -> (f64, f64) {
+        let theta = self.0[i][j];
+        (step * cos(theta), step * sin(theta))
+    }
+}
+
 /// Cells are computed lazily, when a flow line first enters them, because most pieces never visit the
 /// whole grid. Each cell caches the displacement of one flow line step instead of the angle.
 #[derive(Debug)]
-pub struct FlowField {
+struct LazyFlowField {
     base: Base,
     disturbances: Vec<(Disturbance, [usize; 4])>,
     /// `(step * cos(theta), step * sin(theta))` by cell; `(0.0, 0.0)` means "not computed yet".
@@ -558,8 +587,8 @@ enum Base {
     Circular { center: (f64, f64), rot: f64 },
 }
 
-impl FlowField {
-    pub fn build(spec: &FlowFieldSpec, traits: &Traits, rng: &mut Rng) -> Self {
+impl LazyFlowField {
+    fn build(spec: &FlowFieldSpec, traits: &Traits, rng: &mut Rng) -> Self {
         let base = match spec {
             FlowFieldSpec::Linear { default_theta } => Base::Constant(*default_theta),
             FlowFieldSpec::Radial {
@@ -582,7 +611,7 @@ impl FlowField {
                 (d, [min_i, max_i, min_j, max_j])
             })
             .collect();
-        FlowField {
+        Self {
             base,
             disturbances,
             steps: vec![(0.0, 0.0); FLOW_FIELD_COLS * FLOW_FIELD_ROWS],
@@ -677,6 +706,15 @@ impl FlowField {
         }
         theta
     }
+}
+
+impl FlowSteps for LazyFlowField {
+    fn constant_angle(&self) -> Option<f64> {
+        match self.base {
+            Base::Constant(theta) if self.disturbances.is_empty() => Some(theta),
+            _ => None,
+        }
+    }
 
     #[inline]
     fn step(&mut self, i: usize, j: usize, step: f64) -> (f64, f64) {
@@ -751,7 +789,16 @@ type FlowLine = Vec<(f64, f64)>;
 
 impl GroupedFlowLines {
     pub fn build(
-        mut flow_field: FlowField,
+        flow_field: FlowField,
+        ignore_flow_field: IgnoreFlowField,
+        start_point_groups: StartPointGroups,
+        rng: &mut Rng,
+    ) -> Self {
+        Self::trace(flow_field, ignore_flow_field, start_point_groups, rng)
+    }
+
+    fn trace(
+        mut flow_field: impl FlowSteps,
         ignore_flow_field: IgnoreFlowField,
         start_point_groups: StartPointGroups,
         rng: &mut Rng,
@@ -761,7 +808,13 @@ impl GroupedFlowLines {
             .0
             .into_iter()
             .map(|group| {
-                Self::build_group(group, curve_length, &mut flow_field, &ignore_flow_field, rng)
+                Self::build_group(
+                    group,
+                    curve_length,
+                    &mut flow_field,
+                    &ignore_flow_field,
+                    rng,
+                )
             })
             .collect::<Vec<FlowLineGroup>>();
         GroupedFlowLines(groups)
@@ -770,16 +823,16 @@ impl GroupedFlowLines {
     fn build_group(
         start_points: Vec<(f64, f64)>,
         curve_length: usize,
-        flow_field: &mut FlowField,
+        flow_field: &mut impl FlowSteps,
         ignore_flow_field: &IgnoreFlowField,
         rng: &mut Rng,
     ) -> FlowLineGroup {
         let ignore = rng.odds(ignore_flow_field.odds);
         let step = w(0.002);
-        let constant = match flow_field.base {
-            _ if ignore => Some(ignore_flow_field.default_theta),
-            Base::Constant(theta) if flow_field.disturbances.is_empty() => Some(theta),
-            _ => None,
+        let constant = if ignore {
+            Some(ignore_flow_field.default_theta)
+        } else {
+            flow_field.constant_angle()
         };
         let constant = constant.map(|theta| (step * cos(theta), step * sin(theta)));
         // Each step of a line depends on the previous one, so a single line leaves the CPU waiting.
@@ -1732,8 +1785,7 @@ fn draw_messy_circle<PM: PaintMode>(
             rng.gauss(y, position_variance),
         );
 
-        let thickness_variance_factor =
-            thickness_variance_multiplier * base_thickness_variance;
+        let thickness_variance_factor = thickness_variance_multiplier * base_thickness_variance;
         let mut single_line_variance = mean_thickness * thickness_variance_factor;
         if r < w(0.002) {
             single_line_variance = mean_thickness * 0.1;
@@ -1851,13 +1903,13 @@ pub fn draw<F: FnMut(Frame)>(
     let mut bullseye_generator = BullseyeGenerator::from_traits(&traits, &mut rng);
     let color_scheme = ColorScheme::from_traits(&traits, color_db, &mut rng);
 
-    let flow_field = FlowField::build(&flow_field_spec, &traits, &mut rng);
+    let flow_field = LazyFlowField::build(&flow_field_spec, &traits, &mut rng);
     eprintln!("built flow field");
     let ignore_flow_field = IgnoreFlowField::build(&flow_field_spec, &mut rng);
     let start_points = StartPointGroups::build(traits.structure, &mut rng);
 
     let grouped_flow_lines =
-        GroupedFlowLines::build(flow_field, ignore_flow_field, start_points, &mut rng);
+        GroupedFlowLines::trace(flow_field, ignore_flow_field, start_points, &mut rng);
     let mut sectors: Sectors = build_sectors(config);
     let mut colors_used = ColorsUsed::new();
     let (mut points, group_sizes) = Points::build(
@@ -2084,6 +2136,28 @@ pub fn draw<F: FnMut(Frame)>(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn editable_flow_field_controls_tracing() {
+        let mut rng = Rng::from_seed(b"editable");
+        let traits = Traits::from_seed(&[0; 32]);
+        let spec = FlowFieldSpec::Linear { default_theta: 0.0 };
+        let FlowField(mut grid) = FlowField::build(&spec, &traits, &mut rng);
+        grid[0][0] = pi(0.5);
+        let lines = GroupedFlowLines::build(
+            FlowField(grid),
+            IgnoreFlowField {
+                odds: 0.0,
+                default_theta: 0.0,
+            },
+            StartPointGroups(vec![vec![(LX, TY)]]),
+            &mut rng,
+        );
+        assert_eq!(
+            lines.0[0][0][1],
+            (LX + w(0.002) * cos(pi(0.5)), TY + w(0.002) * sin(pi(0.5)))
+        );
+    }
 
     /// Tests that the hard-coded values for [`SPC`], [`FLOW_FIELD_ROWS`], and [`FLOW_FIELD_COLS`]
     /// match the computed values used (either implicitly or explicitly) in the JavaScript algorithm.

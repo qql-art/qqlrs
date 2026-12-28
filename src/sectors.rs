@@ -31,6 +31,7 @@ pub struct Sectors {
     sectors: Box<[[Sector; NUM_SECTORS]; NUM_SECTORS]>,
     /// The collider that was in the way last time, tried first next time.
     last_hit: Option<Collider>,
+    use_shortcuts: bool,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -127,13 +128,21 @@ impl Sectors {
             iy,
             sectors,
             last_hit: None,
+            use_shortcuts: true,
         }
     }
 
     /// Tests whether the given collider can be included in this sector grid without any
     /// collisions, and adds it if it can. Returns whether the collider was added.
     pub fn test_and_add(&mut self, collider: Collider) -> bool {
-        if let Some(other) = &self.last_hit {
+        // QQL uses small virtual coordinates, but callers can supply arbitrary
+        // values. Beyond this range f32 rounding can exceed ROOM. Once a large
+        // collider enters the grid, later queries must also use the exact path.
+        const LIMIT: f64 = 4096.0;
+        self.use_shortcuts &= collider.position.0.abs() <= LIMIT
+            && collider.position.1.abs() <= LIMIT
+            && collider.radius.abs() <= LIMIT;
+        if let Some(other) = self.last_hit.filter(|_| self.use_shortcuts) {
             // Neighbors on a flow line mostly run into the same collider. With this much overlap the two
             // also share a sector, and rounding cannot change the answer.
             let (dx, dy) = (
@@ -155,9 +164,18 @@ impl Sectors {
             return true;
         };
         let fast_collisions = self.fast_collisions;
+        let use_shortcuts = self.use_shortcuts;
         let mut hit = None;
         'search: for sector in self.sectors(&affected) {
-            hit = sector.find(fast_collisions, &collider);
+            hit = if use_shortcuts {
+                sector.find(fast_collisions, &collider)
+            } else {
+                sector
+                    .all
+                    .iter()
+                    .copied()
+                    .find(|other| collides(fast_collisions, &collider, other))
+            };
             if hit.is_some() {
                 break 'search;
             }
@@ -274,6 +292,25 @@ mod tests {
                 self.cells[k].push(c);
             }
             true
+        }
+    }
+
+    #[test]
+    fn large_coordinates_do_not_hide_overlaps() {
+        for fast_collisions in [false, true] {
+            let config = Config {
+                fast_collisions,
+                ..Default::default()
+            };
+            let mut sectors = Sectors::new(&config, 99_999_900.0, 100_000_100.0, -100.0, 100.0);
+            let circle = |x| Collider {
+                position: (x, 0.0),
+                radius: 1.0,
+            };
+            // These centers round to f32 values eight units apart.
+            assert!(sectors.test_and_add(circle(100_000_003.9)));
+            assert!(!sectors.test_and_add(circle(100_000_004.1)));
+            assert!(sectors.test_and_add(circle(100_000_007.0)));
         }
     }
 

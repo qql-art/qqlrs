@@ -124,12 +124,19 @@ pub fn sqrt_all(values: &mut [f64]) {
             }
             for i in 0..N {
                 let next = guess[i] - error[i] / (2.0 * guess[i]);
-                guess[i] = if error[i].abs() < 1e-7 { guess[i] } else { next };
+                guess[i] = if error[i].abs() < 1e-7 {
+                    guess[i]
+                } else {
+                    next
+                };
             }
         }
         chunk.copy_from_slice(&guess);
     }
-    chunks.into_remainder().iter_mut().for_each(|v| *v = sqrt(*v));
+    chunks
+        .into_remainder()
+        .iter_mut()
+        .for_each(|v| *v = sqrt(*v));
 }
 
 /// Computes the distance between two points.

@@ -34,9 +34,9 @@ an Apple M4 with 16 GB of memory, excluding PNG encoding.
 
 | Piece | JavaScript | qqlrs 0.2.0 | qqlrs 0.2.0 with `--chunks 2x4` |
 |---|---:|---:|---:|
-| [QQL #237][qql237] | 7.00 | 2.46 | 0.84 |
-| [QQL #200][qql200] | 11.13 | 7.04 | 1.84 |
-| [QQL #198][qql198] | 8.40 | 5.83 | 1.26 |
+| [QQL #237][qql237] | 7.00 | 2.80 | 0.91 |
+| [QQL #200][qql200] | 11.13 | 8.22 | 2.04 |
+| [QQL #198][qql198] | 8.40 | 6.70 | 1.42 |
 
 [QQL]: https://qql.art
 [@wchargin]: https://wchargin.com

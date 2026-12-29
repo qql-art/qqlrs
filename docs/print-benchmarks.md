@@ -10,19 +10,19 @@ and should not be used to predict the average speedup across all mints.
 
 | QQL | JS | Rust | Rust with `--chunks 2x4` |
 |---|---:|---:|---:|
-| #237 | 7.00 | 2.46 | 0.84 |
-| #200 | 11.13 | 7.04 | 1.84 |
-| #198 | 8.40 | 5.83 | 1.26 |
-| #103 | 2.00 | 1.78 | 0.60 |
-| #248 | 2.57 | 1.65 | 0.41 |
-| #326 | 2.75 | 2.52 | 0.56 |
-| #284 | 6.74 | 5.74 | 1.10 |
-| #77 | 2.67 | 1.52 | 0.41 |
-| #219 | 2.61 | 1.48 | 0.44 |
-| #234 | 1.13 | 0.61 | 0.30 |
-| #5 | 5.15 | 3.66 | 0.83 |
-| #337 | 3.38 | 2.31 | 0.64 |
-| **Total** | 55.54 | 36.60 | 9.22 |
+| #237 | 7.00 | 2.80 | 0.91 |
+| #200 | 11.13 | 8.22 | 2.04 |
+| #198 | 8.40 | 6.70 | 1.42 |
+| #103 | 2.00 | 2.14 | 0.68 |
+| #248 | 2.57 | 1.99 | 0.45 |
+| #326 | 2.75 | 3.03 | 0.64 |
+| #284 | 6.74 | 6.67 | 1.32 |
+| #77 | 2.67 | 1.76 | 0.45 |
+| #219 | 2.61 | 1.72 | 0.49 |
+| #234 | 1.13 | 0.73 | 0.32 |
+| #5 | 5.15 | 4.08 | 0.92 |
+| #337 | 3.38 | 2.66 | 0.74 |
+| **Total** | 55.54 | 42.52 | 10.38 |
 
 ## Method
 
@@ -34,11 +34,27 @@ and should not be used to predict the average speedup across all mints.
   Each seed ran in a new page after warming up with #219 at width 800.
   Timing included the draw call and a one-pixel readback to flush the canvas.
 - Each cell represents one timed run. The Rust runs used commit
-  `a493927` and ran serially. Totals use unrounded times. Small
+  `a718c50` and ran serially. Totals use unrounded times. Small
   differences may be timing noise.
 - All 12 Rust images matched between single and eight-chunk runs.
   The JavaScript timing is a performance reference. For pixel comparisons
   with JavaScript, see the [compatibility suite](../compatibility/README.md).
+
+## Cost of the wide stroke changes
+
+We alternated which build ran first on each of the 12 seeds. The table
+shows elapsed seconds summed across each batch. At print resolution both
+chunk layouts produced identical pixels within each build.
+
+| Size and chunks | Before (f956cd1) | Revised (a718c50) |
+|---|---:|---:|
+| 1800 × 2250, 1×1 | 4.62 | 4.75 |
+| 9600 × 12000, 1×1 | 37.11 | 42.52 |
+| 9600 × 12000, 2×4 | 9.35 | 10.38 |
+
+The new renderer takes extra quarter-pixel steps near edge crossings.
+In a separate [five-print comparison](../compatibility/README.md#wide-stroke-verification),
+the number of pixels differing from Chrome dropped by 95.6%.
 
 ## Native memory at 1800 × 2250
 

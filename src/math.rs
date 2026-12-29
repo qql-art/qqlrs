@@ -9,6 +9,17 @@ pub fn modulo(n: f64, m: f64) -> f64 {
     // Properly, this would be just `n.rem_euclid(m)`, but the QQL implementation behaves
     // differently when *both* `n` and `m` are negative. Out of an abundance of caution, we copy
     // that implementation, even though it's slower.
+    //
+    // The fast path avoids two slow remainders. It gives the same bits, since `n % m == n` here and
+    // `t - m` is exact for `m <= t < 2 * m`.
+    if m > 0.0 && n > -m && n < m {
+        let t = n + m;
+        if t < m {
+            return t;
+        } else if t < 2.0 * m {
+            return t - m;
+        }
+    }
     ((n % m) + m) % m
 }
 
@@ -86,6 +97,46 @@ fn sqrt(value: f64) -> f64 {
         guess -= error / divisor;
     }
     guess
+}
+
+/// Replaces every value by its [`sqrt`], four at a time. Every lane takes the same steps as the scalar
+/// version, so the results are identical bit for bit.
+pub(crate) fn sqrt_all(values: &mut [f64]) {
+    const N: usize = 4;
+    let mut chunks = values.chunks_exact_mut(N);
+    for chunk in &mut chunks {
+        let value: [f64; N] = (&*chunk).try_into().unwrap();
+        if !value.iter().all(|v| *v > 1e-6) {
+            chunk.iter_mut().for_each(|v| *v = sqrt(*v));
+            continue;
+        }
+        // The divisor test of `sqrt` cannot succeed for values this large.
+        let mut guess = value;
+        for _ in 0..1000 {
+            let mut error = [0.0; N];
+            let mut going = 0;
+            for i in 0..N {
+                error[i] = guess[i] * guess[i] - value[i];
+                going += (error[i].abs() >= 1e-7) as u32;
+            }
+            if going == 0 {
+                break;
+            }
+            for i in 0..N {
+                let next = guess[i] - error[i] / (2.0 * guess[i]);
+                guess[i] = if error[i].abs() < 1e-7 {
+                    guess[i]
+                } else {
+                    next
+                };
+            }
+        }
+        chunk.copy_from_slice(&guess);
+    }
+    chunks
+        .into_remainder()
+        .iter_mut()
+        .for_each(|v| *v = sqrt(*v));
 }
 
 /// Computes the distance between two points.
@@ -184,6 +235,33 @@ mod tests {
     }
 
     #[test]
+    fn test_modulo_fast_path() {
+        let mut rng = crate::rand::Rng::from_seed(b"modulo");
+        let edges = [0.0, -0.0, 1e-300, -1e-300, 2.0 * PI, -2.0 * PI];
+        let random = std::iter::repeat_with(|| rng.uniform(-20.0, 20.0)).take(100_000);
+        for n in edges.into_iter().chain(random) {
+            for m in [2.0 * PI, 3.0, 1e-3] {
+                let slow = ((n % m) + m) % m;
+                assert_eq!(modulo(n, m).to_bits(), slow.to_bits(), "{n} mod {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_sqrt_all_matches_sqrt() {
+        let mut rng = crate::rand::Rng::from_seed(b"sqrt");
+        let mut values = vec![0.0, 1e-20, 1e-7, 1e-6, 1.1e-6, 1.0, 4.0, 1e7];
+        for exponent in -8..8 {
+            values.extend((0..1001).map(|_| rng.rnd() * 10.0f64.powi(exponent)));
+        }
+        let mut actual = values.clone();
+        sqrt_all(&mut actual);
+        for (value, actual) in values.into_iter().zip(actual) {
+            assert_eq!(actual.to_bits(), sqrt(value).to_bits(), "sqrt of {value}");
+        }
+    }
+
+    #[test]
     fn test_modulo() {
         let a = 4.0;
         let b = 3.0;
@@ -205,14 +283,18 @@ mod tests {
 
     #[test]
     fn test_sin_cos() {
-        const TEST_CASES: &'static [(f64, f64, f64)] = &[
+        const TEST_CASES: &[(f64, f64, f64)] = &[
             (0.0, 0.0, 1.0),
             (0.1, 0.09972839720069836, 0.9935973557943562),
             (1.0, 0.8403747950252756, 0.5395579585710483),
-            (1.5707963267948966, 0.9984625, 0.00003250000000000475),
+            (
+                std::f64::consts::FRAC_PI_2,
+                0.9984625,
+                0.00003250000000000475,
+            ),
             (2.0, 0.9074940439786922, -0.41534209884358286),
-            (3.141592653589793, 0.0, -0.99795),
-            (6.283185307179586, 0.0, 1.0),
+            (std::f64::consts::PI, 0.0, -0.99795),
+            (std::f64::consts::TAU, 0.0, 1.0),
             (10.0, -0.5439582041429563, -0.8389752174069942),
             (-0.1, -0.09972839720069898, 0.993597355794356),
             (-1.0, -0.8403747950252756, 0.5395579585710483),
@@ -240,7 +322,7 @@ mod tests {
 
     #[test]
     fn test_sqrt() {
-        const TEST_CASES: &'static [(f64, f64)] = &[
+        const TEST_CASES: &[(f64, f64)] = &[
             (0.0, 0.0),
             (0.1, 0.3162277665175675),
             (1.0, 1.0),
@@ -268,7 +350,7 @@ mod tests {
             d: f64,
             ub: f64,
         }
-        const TEST_CASES: &'static [TestCase] = &[
+        const TEST_CASES: &[TestCase] = &[
             TestCase {
                 points: ((0.0, 0.0), (3.0, 4.0)),
                 lb: 4.82072072072072,
@@ -299,7 +381,7 @@ mod tests {
                     p1, p2, actual_lb, actual_d, actual_ub, lb, d, ub
                 );
             }
-            if !(actual_ub >= actual_d) || !(actual_lb <= actual_d) {
+            if !(actual_lb <= actual_d && actual_d <= actual_ub) {
                 panic!(
                     "{:?} ~> {:?}: bad bounds: {} .. {} .. {}",
                     p1, p2, actual_lb, actual_d, actual_ub
@@ -314,7 +396,7 @@ mod tests {
             points: ((f64, f64), (f64, f64)),
             angle: f64,
         }
-        const TEST_CASES: &'static [TestCase] = &[
+        const TEST_CASES: &[TestCase] = &[
             TestCase {
                 points: ((1.0, 2.0), (3.0, 5.0)),
                 angle: 0.9827989414909313,

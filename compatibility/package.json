@@ -1,0 +1,16 @@
+{
+  "name": "qql-render-compatibility",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "snapshot": "node snapshot.mjs",
+    "test": "node --test *.test.mjs",
+    "native": "node native.mjs",
+    "compare": "node compare.mjs --render",
+    "check": "node compare.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.55.0",
+    "pngjs": "7.0.0"
+  }
+}

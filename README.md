@@ -11,9 +11,13 @@ notable characteristics:
     should look the same in both implementations (see ["Fidelity
     expectations"][fidelity] for details).
 
--   **Performance:** Between a faster core (sequential) implementation
-    and support for **multicore rendering** of a single QQL, this
-    renderer often runs 4–8× faster than the original.
+-   **Performance:** Split a single print across multiple CPU cores with
+    `--chunks 2x4`. The [print benchmark](docs/print-benchmarks.md) compares
+    this mode with single-threaded Rust and the original JavaScript renderer.
+    At any resolution, the renderer computes flow field cells on demand,
+    caches their steps, and advances up to eight independent flow lines in
+    turn. It places points in batches of up to 128 flow lines and releases
+    the collision grid before painting. These optimizations require no flags.
 
 -   **Features:** This implementation has some additional knobs and dials, for
     speed, quality, flexibility, and fun. See ["Features"][features] below.
@@ -25,19 +29,14 @@ notable characteristics:
     tweak it yourself. (Just don't suggest that outputs from a tweaked
     algorithm are "official" QQLs, please.)
 
-As a quick, imperfect performance comparison, rendering some QQLs at
-9600×12000px on my laptop, across the original JavaScript renderer, this
-implementation in sequential mode, and this implementation in parallel
-mode (`--chunks 2x4`):
+For example, these are render times in seconds at 9600 × 12000 pixels on
+an Apple M4 with 16 GB of memory, excluding PNG encoding.
 
-| Piece | Original | Sequential | Parallel | Speedup |
-|---|--:|--:|--:|--:|
-| [QQL #237][qql237] | 31.57s | 9.84s | 5.86s | **5.4× faster** |
-| [QQL #200][qql200] | 53.12s | 22.88s | 8.04s | **6.6× faster** |
-| [QQL #198][qql198] | 48.97s | 18.26s | 6.02s | **8.1× faster** |
-
-In addition to the speed improvements, this implementation tends to use
-about half as much RAM compared to the original.
+| Piece | JavaScript | qqlrs 0.2.0 | qqlrs 0.2.0 with `--chunks 2x4` |
+|---|---:|---:|---:|
+| [QQL #237][qql237] | 7.00 | 2.80 | 0.91 |
+| [QQL #200][qql200] | 11.13 | 8.22 | 2.04 |
+| [QQL #198][qql198] | 8.40 | 6.70 | 1.42 |
 
 [QQL]: https://qql.art
 [@wchargin]: https://wchargin.com
@@ -49,14 +48,22 @@ about half as much RAM compared to the original.
 ## Attribution
 
 The QQL project and the original art algorithm were created by Tyler Hobbs and
-Dandelion Indigo Lee. This implementation was written by @wchargin.
+Dandelion Indigo Lee. The original Rust implementation was written by @wchargin.
+[@pixrenaissance](https://github.com/pixrenaissance/qqlrs) contributed
+the lazy flow field, collision and math optimizations, and faster
+hairline painting in 0.2.0.
 
 This repository is dual-licensed under Apache 2.0 and MIT terms.
+The rasterizer includes code adapted from Skia. See [LICENSE-SKIA](LICENSE-SKIA)
+for the additional notice and redistribution terms.
 
 ## Getting started
 
-This project uses the standard [Rust][] toolchain. You will need Rust 1.67.0 or
-newer. To build:
+This project uses the standard [Rust][] toolchain. You will need Rust 1.70.0 or
+newer. On Debian or Ubuntu, install the native build dependencies with
+`sudo apt-get install pkg-config libfontconfig1-dev` before building.
+
+Run the tests and build the CLI with these commands.
 
 ```shell
 $ cargo test --release
@@ -87,8 +94,8 @@ of parallelism, and save it to a temporary file:
     ;
 ```
 
-Despite rendering a 42 megapixel view into a 461 megapixel virtual canvas, this
-completes in just 1.7 seconds on my laptop, using 399 MB of RAM at peak.
+This renders a 42 megapixel crop without allocating a full 461 megapixel
+canvas.
 
 To learn about what options are available, pass `-h` to read help text, or keep
 reading this document.
@@ -186,15 +193,11 @@ advantage of 8 threads. Each thread performs a viewport-restricted render of
 just its grid. Once all the threads are done, we assemble their results onto
 the final canvas.
 
-The main advantage is that each thread gets to skip over any circles that are
-entirely outside its grid cell. If there are many circles in the QQL that touch
-all the grid cells, then this will be less effective. However, even when few or
-no circles are able to be culled, we can still see significant speedups, which
-may be due to cache locality: each thread has a smaller amount of image data to
-work with. Even using a `2x1` chunk layout on [QQL #26][qql026], where every
-circle needs to be painted in every chunk, I still see a 1.3× speedup! For QQLs
-that *are* better suited due to having circles well distributed, speedups on
-the order of 2–3× are more common.
+Each thread skips circles outside its cell. For wider strokes that cross
+cell boundaries, the renderer keeps the original image coordinates for
+antialiasing and limits pixel work to the cell. It tracks the covered
+ranges of each row to skip the empty centers of large rings. The benefit
+depends on the size and distribution of rings in the image.
 
 Use the **`--chunks <WxH>`** option to specify a grid layout. For example,
 `--chunks 2x4` uses a grid 2 chunks wide and 4 chunks high. Ideally, the
@@ -203,11 +206,8 @@ exceed that number (like, `--chunks 16x16`) but this will probably make things
 slower. The default value is `--chunks 1x1`, which corresponds to no
 parallelism.
 
-In principle, you might see some seams or artifacts along the chunk boundaries.
-In practice, these tend to be entirely imperceptible, even with the aid of
-digital analysis. If you find otherwise, let me know! I'd love to take a look.
-
-[qql026]: https://qql.art/token/0x01f93c96448ebd097a1a2a5358a4b3550ad0354c5e0fbf8464caffff11280ac8
+Each chunk uses the same pixel coordinates as the full image. Changing the
+grid should preserve every pixel, including at odd widths and in cropped views.
 
 ### Incremental animations
 
@@ -253,6 +253,11 @@ ffmpeg -framerate 30 -i build/out%04d.png -vf format=yuv420p build/out.mp4
 (The `-vf format=yuv420p` arguments instruct FFmpeg to use YUV 4:2:0 chroma
 subsampling; this slightly degrades color quality, but makes the video
 compatible with more players.)
+
+By default, the last frame adds the splatters. With
+**`--splatter-immediately`**, intermediate frames preview splatters on a
+separate layer. In both modes the final frame and the canvas returned by
+`art::draw` should match a still render pixel for pixel.
 
 Rendering with `--animate` is *much faster* than successively re-rendering
 QQLs. All the layout information only has to be computed once, and each frame
@@ -347,16 +352,20 @@ and there are some known deviations.
 
 ### Canvas details
 
-Both this implementation and the original use the `stroke` primitive on their
-respective canvas APIs to do all the actual painting. The implementations
-should emit "semantically the same" strokes, but the underlying canvas APIs may
-rasterize those strokes slightly differently. For example, you may see
-differences in antialiasing.
+Starting with qqlrs 0.2.0, the default renderer follows the original p5.js
+color rounding and ring spacing and approximates Chrome CPU Canvas2D stroke
+coverage in Rust. Rendering requires no browser. The seed format, random
+number generator and layout algorithm are unchanged. Existing seeds can
+produce different pixels compared with qqlrs 0.1.0.
 
-This purely affects painting, not layout, so should never change the overall
-appearance of a QQL. These kinds of differences tend to be visible only at very
-high resolutions (say, 10k pixels wide at 100% zoom) and when directly
-comparing the outputs of the two implementations.
+The [compatibility suite](compatibility/README.md) compares 348 minted QQLs
+at 800 × 1000. In the reference environment, 237 match JavaScript pixel for
+pixel. Antialiasing can vary with resolution, browser and platform.
+The [higher resolution checks](compatibility/README.md#higher-resolution-checks)
+also cover 13 marketplace seeds at 1800 × 2250 and five at 9600 × 12000.
+For wide strokes, the renderer subdivides rows near crossing edges and uses
+different rounding for direct and accumulated coverage. These choices affect
+the pixels along a ring without changing its position or color selection.
 
 ### Implementation-defined transcendentals
 
@@ -392,7 +401,7 @@ anyway, just for kicks.
 The original implementation internally shuffles lists by pairing each element
 with a uniform deviate and sorting the pairs by the deviates. However, it
 doesn't account for the possibility that two deviates might collide, which
-happens with non-negigible probability since the uniform deviates are sampled
+happens with non-negligible probability since the uniform deviates are sampled
 from a space of size 2^32.
 
 When two such deviates collide, the sort order under the original algorithm is

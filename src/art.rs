@@ -1,17 +1,21 @@
 use std::collections::BTreeMap;
 
-use raqote::{DrawOptions, DrawTarget, PathBuilder, SolidSource, Source, StrokeStyle};
+use raqote::{DrawOptions, DrawTarget, SolidSource, Source};
 
 use super::color::{ColorDb, ColorKey, ColorSpec};
 use super::config::{Animation, Config, FractionalViewport};
 use super::layouts::StartPointGroups;
-use super::math::{angle, cos, dist, modulo, pi, rescale, sin};
+use super::math::{angle, cos, dist, modulo, pi, rescale, sin, sqrt_all};
 use super::rand::Rng;
-use super::sectors::{Collider, Sectors};
+use super::sectors::{Collider, PointGrid, Sectors};
 use super::traits::*;
 
 mod colors_used;
+mod hairline;
+mod points;
+mod wide;
 pub use colors_used::ColorsUsed;
+use points::PaintPoint;
 
 // Use a constant width and height for all of our calculations to avoid
 // float-precision based differences across different window sizes.
@@ -535,43 +539,94 @@ impl ColorScheme {
     }
 }
 
-// NOTE: This struct definition shadows the `traits::FlowField` enum.
+/// Upper bound on the number of disturbances; see `Disturbance::build`.
+const MAX_DISTURBANCES: usize = 60;
+
+/// Editable grid of angles for callers that build their own flow lines.
 #[derive(Debug)]
 pub struct FlowField(pub Box<[[f64; FLOW_FIELD_ROWS]; FLOW_FIELD_COLS]>);
 
 impl FlowField {
     pub fn build(spec: &FlowFieldSpec, traits: &Traits, rng: &mut Rng) -> Self {
-        let mut ff = match spec {
-            FlowFieldSpec::Linear { default_theta } => Self::raw_linear(*default_theta),
+        let field = LazyFlowField::build(spec, traits, rng);
+        let mut grid = vec![[0.0; FLOW_FIELD_ROWS]; FLOW_FIELD_COLS];
+        for (i, column) in grid.iter_mut().enumerate() {
+            for (j, angle) in column.iter_mut().enumerate() {
+                *angle = field.theta(i, j);
+            }
+        }
+        Self(grid.into_boxed_slice().try_into().unwrap())
+    }
+}
+
+trait FlowSteps {
+    fn constant_angle(&self) -> Option<f64> {
+        None
+    }
+    fn step(&mut self, i: usize, j: usize, step: f64) -> (f64, f64);
+}
+
+impl FlowSteps for FlowField {
+    fn step(&mut self, i: usize, j: usize, step: f64) -> (f64, f64) {
+        let theta = self.0[i][j];
+        (step * cos(theta), step * sin(theta))
+    }
+}
+
+/// Cells are computed lazily, when a flow line first enters them, because most pieces never visit the
+/// whole grid. Each cell caches the displacement of one flow line step instead of the angle.
+#[derive(Debug)]
+struct LazyFlowField {
+    base: Base,
+    disturbances: Vec<(Disturbance, [usize; 4])>,
+    /// `(step * cos(theta), step * sin(theta))` by cell; `(0.0, 0.0)` means "not computed yet".
+    steps: Vec<(f64, f64)>,
+}
+
+#[derive(Debug)]
+enum Base {
+    Constant(f64),
+    Circular { center: (f64, f64), rot: f64 },
+}
+
+impl LazyFlowField {
+    fn build(spec: &FlowFieldSpec, traits: &Traits, rng: &mut Rng) -> Self {
+        let base = match spec {
+            FlowFieldSpec::Linear { default_theta } => Base::Constant(*default_theta),
             FlowFieldSpec::Radial {
                 circularity,
                 direction,
                 rotation,
                 default_theta: _,
-            } => Self::raw_circular(*circularity, *direction, *rotation, traits.version, rng),
+            } => Self::circular(*circularity, *direction, *rotation, traits.version, rng),
         };
-        let disturbances = Disturbance::build(traits, rng);
-        ff.adjust(&disturbances);
-        ff
+        let disturbances = Disturbance::build(traits, rng)
+            .into_iter()
+            .map(|d| {
+                let ((cx, cy), radius) = (d.center, d.radius);
+                let (min_x, max_x) = (cx - radius, cx + radius);
+                let (min_y, max_y) = (cy - radius, cy + radius);
+                let min_i = usize::max(0, ((min_x - LX) / SPC).floor() as usize);
+                let max_i = usize::min(FLOW_FIELD_COLS - 1, ((max_x - LX) / SPC).ceil() as usize);
+                let min_j = usize::max(0, ((min_y - TY) / SPC).floor() as usize);
+                let max_j = usize::min(FLOW_FIELD_ROWS - 1, ((max_y - TY) / SPC).ceil() as usize);
+                (d, [min_i, max_i, min_j, max_j])
+            })
+            .collect();
+        Self {
+            base,
+            disturbances,
+            steps: vec![(0.0, 0.0); FLOW_FIELD_COLS * FLOW_FIELD_ROWS],
+        }
     }
 
-    fn constant_flow_field(theta: f64) -> Box<[[f64; FLOW_FIELD_ROWS]; FLOW_FIELD_COLS]> {
-        let vec_of_arrays = vec![[theta; FLOW_FIELD_ROWS]; FLOW_FIELD_COLS];
-        let slice_of_arrays = vec_of_arrays.into_boxed_slice();
-        slice_of_arrays.try_into().unwrap()
-    }
-
-    fn raw_linear(default_theta: f64) -> Self {
-        FlowField(Self::constant_flow_field(default_theta))
-    }
-
-    fn raw_circular(
+    fn circular(
         circularity: f64,
         direction: Direction,
         rotation: Rotation,
         version: Version,
         rng: &mut Rng,
-    ) -> Self {
+    ) -> Base {
         let mut rot = circularity / 2.0;
         if let Direction::Out = direction {
             rot = 1.0 - rot;
@@ -580,8 +635,6 @@ impl FlowField {
             rot = 2.0 - rot;
         }
         rot = pi(rot);
-
-        let mut flow_points = Self::constant_flow_field(0.0);
 
         let cx = {
             let fst = rng.uniform(w(0.0), w(1.0));
@@ -618,47 +671,64 @@ impl FlowField {
             ])
         };
 
-        let mut x = LX;
-        for col in &mut *flow_points {
-            let mut y = TY;
-            for point in col {
-                let mut a = angle((x, y), (cx, cy));
+        Base::Circular {
+            center: (cx, cy),
+            rot,
+        }
+    }
+
+    fn theta(&self, i: usize, j: usize) -> f64 {
+        let point = (LX + SPC * i as f64, TY + SPC * j as f64);
+        let mut theta = match self.base {
+            Base::Constant(theta) => theta,
+            Base::Circular { center, rot } => {
+                let mut a = angle(point, center);
                 if a.is_nan() {
                     a = 0.0;
                 }
-                *point = a + rot;
-                y += SPC;
+                a + rot
             }
-            x += SPC;
+        };
+        let mut near = [0usize; MAX_DISTURBANCES];
+        let mut squares = [0.0f64; MAX_DISTURBANCES];
+        let mut n = 0;
+        for (k, (d, [min_i, max_i, min_j, max_j])) in self.disturbances.iter().enumerate() {
+            if i < *min_i || i > *max_i || j < *min_j || j > *max_j {
+                continue;
+            }
+            let (dx, dy) = (d.center.0 - point.0, d.center.1 - point.1);
+            near[n] = k;
+            squares[n] = dx * dx + dy * dy;
+            n += 1;
         }
-        FlowField(flow_points)
+        sqrt_all(&mut squares[..n]);
+        for (&k, &dist) in near[..n].iter().zip(&squares[..n]) {
+            let d = &self.disturbances[k].0;
+            theta += rescale(dist, (0.0, d.radius), (d.theta, 0.0));
+        }
+        theta
+    }
+}
+
+impl FlowSteps for LazyFlowField {
+    fn constant_angle(&self) -> Option<f64> {
+        match self.base {
+            Base::Constant(theta) if self.disturbances.is_empty() => Some(theta),
+            _ => None,
+        }
     }
 
-    fn adjust(&mut self, disturbances: &[Disturbance]) {
-        for d in disturbances {
-            let Disturbance {
-                center: (cx, cy),
-                theta,
-                radius,
-            } = d;
-            let (min_x, max_x) = (cx - radius, cx + radius);
-            let (min_y, max_y) = (cy - radius, cy + radius);
-
-            let min_i = usize::max(0, ((min_x - LX) / SPC).floor() as usize);
-            let max_i = usize::min(FLOW_FIELD_COLS - 1, ((max_x - LX) / SPC).ceil() as usize);
-            let min_j = usize::max(0, ((min_y - TY) / SPC).floor() as usize);
-            let max_j = usize::min(FLOW_FIELD_ROWS - 1, ((max_y - TY) / SPC).ceil() as usize);
-
-            for i in min_i..=max_i {
-                let x = LX + SPC * i as f64;
-                for j in min_j..=max_j {
-                    let y = TY + SPC * j as f64;
-                    let dist = dist((*cx, *cy), (x, y));
-                    let theta_adjust = rescale(dist, (0.0, *radius), (*theta, 0.0));
-                    self.0[i][j] += theta_adjust;
-                }
-            }
+    #[inline]
+    fn step(&mut self, i: usize, j: usize, step: f64) -> (f64, f64) {
+        let k = i * FLOW_FIELD_ROWS + j;
+        let known = self.steps[k];
+        if known != (0.0, 0.0) {
+            return known;
         }
+        let theta = self.theta(i, j);
+        let new = (step * cos(theta), step * sin(theta));
+        self.steps[k] = new;
+        new
     }
 }
 
@@ -719,68 +789,136 @@ pub struct GroupedFlowLines(pub Vec<FlowLineGroup>);
 type FlowLineGroup = Vec<FlowLine>;
 type FlowLine = Vec<(f64, f64)>;
 
+struct FlowGroup {
+    starts: Vec<(f64, f64)>,
+    ignore: bool,
+}
+
+// Consume every group's random choice before placing the first point.
+// Tracing itself draws no entropy, so it can be interleaved with placement.
+fn plan_lines(
+    starts: StartPointGroups,
+    spec: IgnoreFlowField,
+    rng: &mut Rng,
+) -> (usize, Vec<FlowGroup>) {
+    let length = *rng.choice(&[500, 650, 850]);
+    let groups = starts
+        .0
+        .into_iter()
+        .map(|starts| FlowGroup {
+            starts,
+            ignore: rng.odds(spec.odds),
+        })
+        .collect();
+    (length, groups)
+}
+
 impl GroupedFlowLines {
     pub fn build(
-        flow_field: FlowField,
+        mut flow_field: FlowField,
         ignore_flow_field: IgnoreFlowField,
         start_point_groups: StartPointGroups,
         rng: &mut Rng,
     ) -> Self {
-        let curve_length = *rng.choice(&[500, 650, 850]);
-        let groups = start_point_groups
-            .0
-            .into_iter()
-            .map(|group| {
-                Self::build_group(group, curve_length, &flow_field, &ignore_flow_field, rng)
-            })
-            .collect::<Vec<FlowLineGroup>>();
-        GroupedFlowLines(groups)
+        let (length, groups) = plan_lines(start_point_groups, ignore_flow_field, rng);
+        Self(
+            groups
+                .into_iter()
+                .map(|g| {
+                    Self::build_group(
+                        &g.starts,
+                        length,
+                        &mut flow_field,
+                        &ignore_flow_field,
+                        g.ignore,
+                    )
+                })
+                .collect(),
+        )
     }
 
     fn build_group(
-        start_points: Vec<(f64, f64)>,
+        start_points: &[(f64, f64)],
         curve_length: usize,
-        flow_field: &FlowField,
+        flow_field: &mut impl FlowSteps,
         ignore_flow_field: &IgnoreFlowField,
-        rng: &mut Rng,
+        ignore: bool,
     ) -> FlowLineGroup {
-        let ignore = rng.odds(ignore_flow_field.odds);
         let step = w(0.002);
-        start_points
-            .into_iter()
-            .map(|(mut x, mut y)| {
-                let mut curve: FlowLine = Vec::with_capacity(curve_length);
-                for _ in 0..curve_length {
-                    #[allow(clippy::manual_range_contains)]
-                    if x < LX || x >= RX || y < TY || y >= BY {
-                        // Terminate the flow line as it has exited the flow field boundary.
-                        curve.shrink_to_fit();
-                        break;
-                    }
-                    let xi = ((x - LX) / SPC).floor() as usize;
-                    let yi = ((y - TY) / SPC).floor() as usize;
-                    let theta = if ignore {
-                        ignore_flow_field.default_theta
-                    } else {
-                        flow_field.0[xi][yi]
-                    };
-                    curve.push((x, y));
-                    x += step * cos(theta);
-                    y += step * sin(theta);
-                }
-                curve
+        let constant = if ignore {
+            Some(ignore_flow_field.default_theta)
+        } else {
+            flow_field.constant_angle()
+        };
+        let constant = constant.map(|theta| (step * cos(theta), step * sin(theta)));
+        // Each step of a line depends on the previous one, so a single line leaves the CPU waiting.
+        // Lines are independent of each other: advance several in turn, and store them in order.
+        const LANES: usize = 8;
+        struct Lane {
+            line: usize,
+            x: f64,
+            y: f64,
+            curve: FlowLine,
+        }
+        let mut lines: FlowLineGroup = vec![Vec::new(); start_points.len()];
+        let mut waiting = start_points.iter().copied().enumerate();
+        let mut next_lane = || {
+            waiting.next().map(|(line, (x, y))| Lane {
+                line,
+                x,
+                y,
+                curve: Vec::with_capacity(curve_length),
             })
-            .collect()
+        };
+        let mut lanes: Vec<Lane> = Vec::with_capacity(LANES);
+        while lanes.len() < LANES {
+            let Some(lane) = next_lane() else { break };
+            lanes.push(lane);
+        }
+        while !lanes.is_empty() {
+            let mut k = 0;
+            while k < lanes.len() {
+                let lane = &mut lanes[k];
+                let (x, y) = (lane.x, lane.y);
+                #[allow(clippy::manual_range_contains)]
+                if lane.curve.len() == curve_length || x < LX || x >= RX || y < TY || y >= BY {
+                    // The flow line is complete or has exited the flow field boundary.
+                    let mut curve = std::mem::take(&mut lane.curve);
+                    curve.shrink_to_fit();
+                    lines[lane.line] = curve;
+                    match next_lane() {
+                        Some(new) => lanes[k] = new,
+                        None => {
+                            lanes.swap_remove(k);
+                        }
+                    }
+                    continue;
+                }
+                // Not negative here, so the cast rounds down.
+                let xi = ((x - LX) / SPC) as usize;
+                let yi = ((y - TY) / SPC) as usize;
+                let (dx, dy) = if let Some(same) = constant {
+                    same
+                } else {
+                    flow_field.step(xi, yi, step)
+                };
+                lane.curve.push((x, y));
+                lane.x += dx;
+                lane.y += dy;
+                k += 1;
+            }
+        }
+        lines
     }
 }
 
-fn build_sectors(config: &Config) -> Sectors {
+fn build_sectors(config: &Config) -> PointGrid {
     const CHECK_MARGIN: f64 = 0.05;
     const CHECK_LEFT: f64 = -VIRTUAL_W * CHECK_MARGIN;
     const CHECK_RIGHT: f64 = VIRTUAL_W + VIRTUAL_W * CHECK_MARGIN;
     const CHECK_TOP: f64 = -VIRTUAL_H * CHECK_MARGIN;
     const CHECK_BOTTOM: f64 = VIRTUAL_H + VIRTUAL_H * CHECK_MARGIN;
-    Sectors::new(config, CHECK_LEFT, CHECK_RIGHT, CHECK_TOP, CHECK_BOTTOM)
+    PointGrid::new(config, CHECK_LEFT, CHECK_RIGHT, CHECK_TOP, CHECK_BOTTOM)
 }
 
 #[derive(Debug)]
@@ -829,7 +967,7 @@ pub struct Point {
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct Hsb(pub f64, pub f64, pub f64);
 
-pub struct Points(Vec<Point>);
+pub struct Points(points::Storage);
 pub struct GroupSizes(Vec<usize>);
 
 impl Hsb {
@@ -858,10 +996,11 @@ pub struct Rgb(pub f64, pub f64, pub f64);
 
 impl Rgb {
     pub fn to_solid_source(self) -> SolidSource {
+        let channel = |x: f64| x.round() as u8;
         SolidSource {
-            r: self.0 as u8,
-            g: self.1 as u8,
-            b: self.2 as u8,
+            r: channel(self.0),
+            g: channel(self.1),
+            b: channel(self.2),
             a: 255,
         }
     }
@@ -870,7 +1009,7 @@ impl Rgb {
     }
 }
 
-impl Point {
+impl PaintPoint {
     fn num_drawn_rings(&self) -> RingCount {
         let natural_rings = self.bullseye.rings;
         // TODO(wchargin): Simplify under the assumption that `natural_rings` starts as 1, 2, 3, or 7.
@@ -911,6 +1050,37 @@ impl Points {
         colors_used: &mut ColorsUsed,
         rng: &mut Rng,
     ) -> (Points, GroupSizes) {
+        Self::place(
+            traits,
+            color_db,
+            grouped_flow_lines.0.into_iter(),
+            |group, emit| group.into_iter().for_each(emit),
+            color_scheme,
+            color_change_odds,
+            spacing_spec,
+            bullseye_generator,
+            scale_generator,
+            |c, _| sectors.test_and_add(c),
+            colors_used,
+            rng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place<G>(
+        traits: &Traits,
+        color_db: &ColorDb,
+        groups: impl ExactSizeIterator<Item = G>,
+        mut visit: impl FnMut(G, &mut dyn FnMut(FlowLine)),
+        color_scheme: &ColorScheme,
+        color_change_odds: &ColorChangeOdds,
+        spacing_spec: &SpacingSpec,
+        bullseye_generator: &mut BullseyeGenerator,
+        scale_generator: &mut ScaleGenerator,
+        mut accept: impl FnMut(Collider, &points::Storage) -> bool,
+        colors_used: &mut ColorsUsed,
+        rng: &mut Rng,
+    ) -> (Points, GroupSizes) {
         fn random_idx(len: usize, rng: &mut Rng) -> usize {
             rng.uniform(0.0, len as f64) as usize
         }
@@ -920,9 +1090,9 @@ impl Points {
 
         let margin_checker = MarginChecker::from_traits(traits);
 
-        let mut all_points = Vec::new();
-        let mut group_sizes = Vec::with_capacity(grouped_flow_lines.0.len());
-        for group in grouped_flow_lines.0 {
+        let mut all_points = points::Storage::default();
+        let mut group_sizes = Vec::with_capacity(groups.len());
+        for group in groups {
             if rng.odds(color_change_odds.group) {
                 primary_color_idx =
                     pick_next_color(&color_scheme.primary_seq, primary_color_idx, rng);
@@ -934,7 +1104,7 @@ impl Points {
             Self::build_group(
                 &mut all_points,
                 color_db,
-                group,
+                |emit| visit(group, emit),
                 color_scheme,
                 primary_color_idx,
                 secondary_color_idx,
@@ -943,7 +1113,7 @@ impl Points {
                 bullseye_generator,
                 base_bullseye_spec,
                 scale_generator,
-                sectors,
+                &mut accept,
                 &margin_checker,
                 colors_used,
                 rng,
@@ -956,9 +1126,9 @@ impl Points {
 
     #[allow(clippy::too_many_arguments)]
     fn build_group(
-        dest: &mut Vec<Point>,
+        dest: &mut points::Storage,
         color_db: &ColorDb,
-        group: FlowLineGroup,
+        visit: impl FnOnce(&mut dyn FnMut(FlowLine)),
         color_scheme: &ColorScheme,
         mut primary_color_idx: usize,
         mut secondary_color_idx: usize,
@@ -967,7 +1137,7 @@ impl Points {
         bullseye_generator: &mut BullseyeGenerator,
         mut bullseye: Bullseye,
         scale_generator: &mut ScaleGenerator,
-        sectors: &mut Sectors,
+        accept: &mut impl FnMut(Collider, &points::Storage) -> bool,
         margin_checker: &MarginChecker,
         colors_used: &mut ColorsUsed,
         rng: &mut Rng,
@@ -997,32 +1167,38 @@ impl Points {
             rng,
         );
 
-        for flow_line in group {
+        let mut multiplier = spacing_spec.multiplier;
+        if scale > w(0.015) {
+            multiplier = multiplier.max(1.02);
+        }
+        let spacing_radius = f64::max(scale * multiplier + spacing_spec.constant, scale * 0.75);
+
+        visit(&mut |flow_line| {
             for (x, y) in flow_line {
-                let mut multiplier = spacing_spec.multiplier;
-                if scale > w(0.015) {
-                    multiplier = multiplier.max(1.02);
-                }
-                let spacing_radius =
-                    f64::max(scale * multiplier + spacing_spec.constant, scale * 0.75);
                 if !margin_checker.in_bounds((x, y), spacing_radius) {
                     continue;
                 }
-                if !sectors.test_and_add(Collider {
-                    position: (x, y),
-                    radius: spacing_radius,
-                }) {
+                if !accept(
+                    Collider {
+                        position: (x, y),
+                        radius: spacing_radius,
+                    },
+                    dest,
+                ) {
                     continue;
                 }
                 primary_color = perturb_color(primary_color, primary_color_spec, rng);
                 secondary_color = perturb_color(secondary_color, secondary_color_spec, rng);
-                dest.push(Point {
-                    position: (x, y),
-                    scale,
-                    primary_color,
-                    secondary_color,
-                    bullseye,
-                })
+                dest.push(
+                    Point {
+                        position: (x, y),
+                        scale,
+                        primary_color,
+                        secondary_color,
+                        bullseye,
+                    },
+                    spacing_radius,
+                )
             }
 
             // For the next line/dot-sequence, potentially change the color and scale
@@ -1042,7 +1218,7 @@ impl Points {
                     .color(color_scheme.secondary_seq[secondary_color_idx])
                     .expect("invalid color");
             }
-        }
+        });
     }
 }
 
@@ -1083,14 +1259,6 @@ fn perturb_color(color: Hsb, spec: &ColorSpec, rng: &mut Rng) -> Hsb {
     Hsb(hue, sat, bright)
 }
 
-fn adjust_draw_radius(config: &Config, points: &mut [Point]) {
-    if config.inflate_draw_radius {
-        for p in points {
-            p.scale = p.scale.max(w(0.00041));
-        }
-    }
-}
-
 /// For [`ColorMode::Stacked`] pieces, this is `Some((dx, dy))`; for other pieces, this is `None`.
 #[derive(Debug, Copy, Clone)]
 struct StackOffset(Option<(f64, f64)>);
@@ -1113,7 +1281,9 @@ struct PaintCtx<PM: PaintMode> {
     viewport: VirtualViewport,
     /// Ratio mapping from "virtual space" (used for layout) to "raster space" (actual pixels on
     /// the output `DrawTarget`).
-    scale_ratio: f32,
+    scale_ratio: f64,
+    frame: hairline::Frame,
+    raster: wide::Rasterizer,
 }
 
 /// A viewport/crop specification in virtual canvas space, where the horizontal axis ranges from
@@ -1124,17 +1294,6 @@ struct VirtualViewport {
     right: f64,
     top: f64,
     bottom: f64,
-}
-
-impl<'a> From<&'a FractionalViewport> for VirtualViewport {
-    fn from(vp: &'a FractionalViewport) -> Self {
-        Self {
-            left: vp.left() * VIRTUAL_W,
-            right: vp.right() * VIRTUAL_W,
-            top: vp.top() * VIRTUAL_H,
-            bottom: vp.bottom() * VIRTUAL_H,
-        }
-    }
 }
 
 /// Computes the actual output canvas dimensions given a viewport and the width of the full virtual
@@ -1148,23 +1307,20 @@ fn canvas_dimensions(fvp: &FractionalViewport, full_width: i32) -> (i32, i32) {
 }
 
 impl<PM: PaintMode> PaintCtx<PM> {
-    /// Assembles a new paint context.
-    ///
-    /// The given `FractionalViewport` overrides any viewport set in the `Config`.
-    fn new(config: &Config, fvp: &FractionalViewport, canvas_width: i32) -> Self {
-        let virtual_vp = VirtualViewport::from(fvp);
-
-        let (w, h) = canvas_dimensions(fvp, canvas_width);
-        let dt = PM::new_draw_target(w, h);
-
-        let min_circle_steps = f64::max(8.0, config.min_circle_steps.unwrap_or(0) as f64);
-        let scale_ratio = (canvas_width as f64 / VIRTUAL_W) as f32;
-
+    fn new(config: &Config, frame: hairline::Frame, w: i32, h: i32) -> Self {
+        let scale_ratio = f64::from(frame.width) / VIRTUAL_W;
         Self {
-            maybe_draw_target: dt,
-            min_circle_steps,
-            viewport: virtual_vp,
+            maybe_draw_target: PM::new_draw_target(w, h),
+            min_circle_steps: f64::max(8.0, config.min_circle_steps.unwrap_or(0) as f64),
             scale_ratio,
+            raster: wide::Rasterizer::default(),
+            frame,
+            viewport: VirtualViewport {
+                left: f64::from(frame.left) / scale_ratio,
+                right: f64::from(frame.left + w) / scale_ratio,
+                top: f64::from(frame.top) / scale_ratio,
+                bottom: f64::from(frame.top + h) / scale_ratio,
+            },
         }
     }
 
@@ -1174,8 +1330,9 @@ impl<PM: PaintMode> PaintCtx<PM> {
 }
 
 #[derive(Debug, Copy, Clone)]
-enum Background {
+enum Background<'a> {
     Transparent,
+    Previous(&'a [u32]),
     Opaque,
 }
 
@@ -1270,7 +1427,7 @@ use paint_mode::PaintMode;
 /// may generate splatter points, and the caller must specify what to do with those.
 enum NormalPoints<'a> {
     Some {
-        points: &'a [Point],
+        points: points::Slice<'a>,
         splatter_sink: SplatterSink<'a>,
     },
     None,
@@ -1283,7 +1440,7 @@ enum SplatterSink<'a> {
     Immediate,
     /// Any generated splatter points should be pushed into a queue to be rendered later (for
     /// incremental rendering).
-    Deferred(&'a mut Vec<Point>),
+    Deferred(&'a mut Vec<PaintPoint>),
     /// Any generated splatter points should be ignored; entropy will not be consumed to compute
     /// their positions and they will not be drawn. This is equivalent to using `Deferred(_)` into
     /// a buffer that is dropped after the render completes.
@@ -1293,13 +1450,13 @@ enum SplatterSink<'a> {
 #[allow(clippy::too_many_arguments)]
 fn render<PM: PaintMode>(
     canvas_width: i32,
-    background: Background,
+    background: Background<'_>,
     traits: &Traits,
     color_db: &ColorDb,
     config: &Config,
     stack_offset: &StackOffset,
     mut normal_points: NormalPoints<'_>,
-    extra_splatter_points: &[Point],
+    extra_splatter_points: &[PaintPoint],
     color_scheme: &ColorScheme,
     colors_used: &mut ColorsUsed,
     rng: &mut Rng,
@@ -1323,6 +1480,11 @@ fn render<PM: PaintMode>(
     let num_chunks: usize = (hsteps * vsteps).try_into().expect("too many chunks!");
 
     let canvas_dims = canvas_dimensions(full_fvp, canvas_width);
+    // Round the crop once. Converting each tile back through fractional
+    // coordinates can shift a whole row or column of tiles by one pixel.
+    let full_height = (i64::from(canvas_width) * 5 / 4) as i32;
+    let origin_x = (full_fvp.left() * f64::from(canvas_width)).round() as i32;
+    let origin_y = (full_fvp.top() * f64::from(full_height)).round() as i32;
     let chunk_origin = |chunk_x: u32, chunk_y: u32| -> (i32, i32) {
         let (w, h) = canvas_dims;
         let x = f64::from(w) * (f64::from(chunk_x) / f64::from(hsteps));
@@ -1331,13 +1493,17 @@ fn render<PM: PaintMode>(
     };
 
     // Pull some `Sync` values off `normal_points`, just the bits that worker threads need.
-    let (normal_points_slice, splatter_sink_immediate): (&[Point], bool) = match normal_points {
-        NormalPoints::Some {
-            points,
-            ref splatter_sink,
-        } => (points, matches!(splatter_sink, SplatterSink::Immediate)),
-        NormalPoints::None => (&[], false),
-    };
+    let (normal_points_slice, splatter_sink_immediate): (Option<points::Slice>, bool) =
+        match normal_points {
+            NormalPoints::Some {
+                points,
+                ref splatter_sink,
+            } => (
+                Some(points),
+                matches!(splatter_sink, SplatterSink::Immediate),
+            ),
+            NormalPoints::None => (None, false),
+        };
 
     struct Output<PM: PaintMode> {
         left_px: i32,
@@ -1345,7 +1511,7 @@ fn render<PM: PaintMode>(
         // `DrawTarget` is `!Send`, so we break it down into its components.
         dt_components: PM::Components,
         colors_used: ColorsUsed,
-        splatter_points: Vec<Point>,
+        splatter_points: Vec<PaintPoint>,
         rng: Rng,
     }
     let process_chunk = |x: u32, y: u32, mut rng: Rng| -> Output<PM> {
@@ -1356,22 +1522,28 @@ fn render<PM: PaintMode>(
             "painting chunk ({}, {}): {}x{}+{}+{}px",
             x, y, width_px, height_px, left_px, top_px
         );
-        let (width_ratio, height_ratio) = (
-            full_fvp.width() / f64::from(canvas_dims.0),
-            full_fvp.height() / f64::from(canvas_dims.1),
-        );
-        let fvp = FractionalViewport::from_whlt(
-            f64::from(width_px) * width_ratio,
-            f64::from(height_px) * height_ratio,
-            f64::from(left_px) * width_ratio + full_fvp.left(),
-            f64::from(top_px) * height_ratio + full_fvp.top(),
-        );
-        let mut pctx = PaintCtx::<PM>::new(config, &fvp, canvas_width);
-        match (background, pctx.draw_target()) {
-            (Background::Transparent, _) => (),
-            (Background::Opaque, None) => (),
-            (Background::Opaque, Some(dt)) => dt.clear(background_color),
+        let frame = hairline::Frame {
+            width: canvas_width,
+            height: full_height,
+            left: origin_x + left_px,
+            top: origin_y + top_px,
         };
+        let mut pctx = PaintCtx::<PM>::new(config, frame, width_px, height_px);
+        match (background, pctx.draw_target()) {
+            (_, None) | (Background::Transparent, _) => (),
+            (Background::Opaque, Some(dt)) => dt.clear(background_color),
+            (Background::Previous(pixels), Some(dt)) => {
+                // Blending into a transparent layer and compositing it later
+                // would round each channel twice. Continue on the actual pixels.
+                let w = width_px as usize;
+                let stride = canvas_dims.0 as usize;
+                for y in 0..height_px as usize {
+                    let start = (top_px as usize + y) * stride + left_px as usize;
+                    dt.get_data_mut()[y * w..(y + 1) * w]
+                        .copy_from_slice(&pixels[start..start + w]);
+                }
+            }
+        }
         let mut colors_used = ColorsUsed::new();
         let mut new_splatter_points = Vec::new();
         paint_normal_points(
@@ -1411,7 +1583,7 @@ fn render<PM: PaintMode>(
             rng,
         }
     };
-    let mut process_splatters = |new_splatters: &[Point]| match &mut normal_points {
+    let mut process_splatters = |new_splatters: &[PaintPoint]| match &mut normal_points {
         NormalPoints::None => (),
         NormalPoints::Some { splatter_sink, .. } => match splatter_sink {
             SplatterSink::Immediate => assert!(new_splatters.is_empty()),
@@ -1446,7 +1618,7 @@ fn render<PM: PaintMode>(
         }
         drop(tx_output);
 
-        let mut pctx_final = PaintCtx::<PM>::new(config, full_fvp, canvas_width);
+        let mut output_canvas = PM::new_draw_target(canvas_dims.0, canvas_dims.1);
         let mut chunks_composited = 0;
         let mut expected_splatter_points = None;
         while let Ok(output) = rx_output.recv() {
@@ -1458,14 +1630,14 @@ fn render<PM: PaintMode>(
                 if output.rng != *rng {
                     panic!("rng state mismatch");
                 }
-                if cfg!(debug)
+                if cfg!(debug_assertions)
                     && output.splatter_points != *expected_splatter_points.as_ref().unwrap()
                 {
                     panic!("new splatter points mismatch");
                 }
             }
             PM::superimpose(
-                &mut pctx_final.maybe_draw_target,
+                &mut output_canvas,
                 &output.dt_components,
                 output.left_px,
                 output.top_px,
@@ -1474,64 +1646,69 @@ fn render<PM: PaintMode>(
             chunks_composited += 1;
         }
         assert_eq!(chunks_composited, num_chunks, "missing some chunks");
-        pctx_final.maybe_draw_target
+        output_canvas
     })
 }
 
 fn paint_normal_points<PM: PaintMode>(
     pctx: &mut PaintCtx<PM>,
     traits: &Traits,
-    points: &[Point],
+    points: Option<points::Slice>,
     stack_offset: &StackOffset,
     color_scheme: &ColorScheme,
-    splatter_points: &mut Vec<Point>,
+    splatter_points: &mut Vec<PaintPoint>,
     rng: &mut Rng,
 ) {
     let is_zebra = matches!(traits.color_mode, ColorMode::Zebra);
-    for p in points {
+    let Some(points) = points else {
+        return;
+    };
+    for mut p in points.iter() {
         let (x, y) = p.position;
 
         // splatter is much more likely closer to the splatter center
-        let splatter_odds_adjustment = f64::powf(
-            rescale(
-                dist(p.position, color_scheme.splatter_center),
-                (0.0, w(1.4)),
-                (1.0, 0.0),
-            ),
-            2.5,
-        );
-        if rng.odds(color_scheme.splatter_odds * splatter_odds_adjustment) {
-            splatter_points.push(p.clone());
+        let splatter_odds = if color_scheme.splatter_odds == 0.0 {
+            0.0 // skip the distance; the random draw below still happens
+        } else {
+            let adjustment = f64::powf(
+                rescale(
+                    dist(p.position, color_scheme.splatter_center),
+                    (0.0, w(1.4)),
+                    (1.0, 0.0),
+                ),
+                2.5,
+            );
+            color_scheme.splatter_odds * adjustment
+        };
+        if rng.odds(splatter_odds) {
+            splatter_points.push(p);
         }
         if let Some((xoff, yoff)) = stack_offset.0 {
             draw_ring_dot(
-                &Point {
+                &PaintPoint {
                     position: (x + xoff, y + yoff),
                     primary_color: p.secondary_color,
                     bullseye: Bullseye {
                         density: p.bullseye.density * rng.gauss(0.99, 0.03),
                         rings: p.bullseye.rings,
                     },
-                    ..p.clone()
+                    ..p
                 },
                 pctx,
                 rng,
             );
         }
-        if is_zebra {
-            draw_ring_dot(p, pctx, rng);
-        } else {
-            let mut p = p.clone();
+        if !is_zebra {
             p.secondary_color = p.primary_color;
-            draw_ring_dot(&p, pctx, rng);
         }
+        draw_ring_dot(&p, pctx, rng);
     }
 }
 
 fn paint_splatter_points<PM: PaintMode>(
     pctx: &mut PaintCtx<PM>,
     color_db: &ColorDb,
-    splatter_points: &[Point],
+    splatter_points: &[PaintPoint],
     color_scheme: &ColorScheme,
     colors_used: &mut ColorsUsed,
     rng: &mut Rng,
@@ -1544,15 +1721,14 @@ fn paint_splatter_points<PM: PaintMode>(
             colors_used,
             rng,
         );
-        let mut p = p.clone();
-        p.primary_color = final_color;
-        p.secondary_color = final_color;
+        let mut p = *p;
+        p.recolor(final_color);
         p.bullseye.density = f64::max(0.17, p.bullseye.density * 0.7);
         draw_ring_dot(&p, pctx, rng);
     }
 }
 
-fn draw_ring_dot<PM: PaintMode>(pt: &Point, pctx: &mut PaintCtx<PM>, rng: &mut Rng) {
+fn draw_ring_dot<PM: PaintMode>(pt: &PaintPoint, pctx: &mut PaintCtx<PM>, rng: &mut Rng) {
     let num_rings = pt.num_drawn_rings();
     let band_step = pt.scale / num_rings as f64;
 
@@ -1570,11 +1746,7 @@ fn draw_ring_dot<PM: PaintMode>(pt: &Point, pctx: &mut PaintCtx<PM>, rng: &mut R
     let mut band_num = 0;
     let mut r = pt.scale;
     while r > w(0.0004) {
-        let color = if band_num % 2 == 0 {
-            pt.primary_color
-        } else {
-            pt.secondary_color
-        };
+        let color = pt.source(band_num);
         band_num += 1;
 
         let band_center_x = rng.gauss(pt.position.0, w(0.0005).min(r * position_variance));
@@ -1613,12 +1785,10 @@ fn draw_messy_circle<PM: PaintMode>(
     r: f64,
     thickness: f64,
     variance_adjust: f64,
-    color: Hsb,
+    source: SolidSource,
     pctx: &mut PaintCtx<PM>,
     rng: &mut Rng,
 ) {
-    let source = color.to_rgb().to_source();
-
     let num_rounds_divisor = if thickness > w(0.02) {
         rescale(thickness, (w(0.02), w(0.04)), (w(0.00021), w(0.00022)))
     } else if thickness > w(0.006) {
@@ -1628,13 +1798,25 @@ fn draw_messy_circle<PM: PaintMode>(
     } else {
         rescale(thickness, (0.0, w(0.006)), (w(0.00016), w(0.00012)))
     };
-    let num_rounds = f64::ceil((thickness / num_rounds_divisor).max(1.0)) as usize;
+    let num_rounds = (thickness / num_rounds_divisor).max(1.0);
 
-    for i in 0..num_rounds {
-        let r = rescale(i as f64, (0.0, num_rounds as f64), (r, r - thickness));
-        let variance_ratio =
-            variance_adjust * rescale(thickness, (w(0.001), w(0.04)), (0.08, 0.03));
-        let mut position_variance = variance_adjust * w(0.0015).min(thickness * variance_ratio);
+    // The same for every round.
+    let variance_ratio = variance_adjust * rescale(thickness, (w(0.001), w(0.04)), (0.08, 0.03));
+    let base_position_variance = variance_adjust * w(0.0015).min(thickness * variance_ratio);
+    let base_thickness_variance = rescale(thickness, (w(0.001), w(0.04)), (0.25, 1.1));
+    let mean_thickness = if thickness > w(0.02) {
+        rescale(thickness, (w(0.02), w(0.04)), (w(0.0007), w(0.00073)))
+    } else if thickness > w(0.006) {
+        rescale(thickness, (w(0.006), w(0.02)), (w(0.0005), w(0.0007)))
+    } else {
+        rescale(thickness, (w(0.001), w(0.006)), (w(0.0001), w(0.0005)))
+    };
+
+    // JS uses the fractional count as its interpolation denominator, even
+    // though the loop still consumes ceil(num_rounds) sets of random draws.
+    for i in 0..num_rounds.ceil() as usize {
+        let r = rescale(i as f64, (0.0, num_rounds), (r, r - thickness));
+        let mut position_variance = base_position_variance;
         let mut thickness_variance_multiplier = 1.0;
         if i < 5 {
             position_variance *= 1.5;
@@ -1645,15 +1827,7 @@ fn draw_messy_circle<PM: PaintMode>(
             rng.gauss(y, position_variance),
         );
 
-        let mean_thickness = if thickness > w(0.02) {
-            rescale(thickness, (w(0.02), w(0.04)), (w(0.0007), w(0.00073)))
-        } else if thickness > w(0.006) {
-            rescale(thickness, (w(0.006), w(0.02)), (w(0.0005), w(0.0007)))
-        } else {
-            rescale(thickness, (w(0.001), w(0.006)), (w(0.0001), w(0.0005)))
-        };
-        let thickness_variance_factor =
-            thickness_variance_multiplier * rescale(thickness, (w(0.001), w(0.04)), (0.25, 1.1));
+        let thickness_variance_factor = thickness_variance_multiplier * base_thickness_variance;
         let mut single_line_variance = mean_thickness * thickness_variance_factor;
         if r < w(0.002) {
             single_line_variance = mean_thickness * 0.1;
@@ -1670,7 +1844,7 @@ fn draw_clean_circle<PM: PaintMode>(
     r: f64,
     thickness: f64,
     eccentricity: f64,
-    source: &Source,
+    source: &SolidSource,
     pctx: &mut PaintCtx<PM>,
     rng: &mut Rng,
 ) {
@@ -1686,13 +1860,22 @@ fn draw_clean_circle<PM: PaintMode>(
     rng.rnd();
 
     if let Some(dt) = PM::as_draw_target(&mut pctx.maybe_draw_target) {
-        if x + (rx + stroke_weight / 2.0) < pctx.viewport.left
-            || x - (rx + stroke_weight / 2.0) > pctx.viewport.right
-            || y + (ry + stroke_weight / 2.0) < pctx.viewport.top
-            || y - (ry + stroke_weight / 2.0) > pctx.viewport.bottom
+        let weight = (stroke_weight * pctx.scale_ratio) as f32;
+        // A miter can project beyond the stroke's half-width. Account for
+        // the outline before rejecting a ring, even on a single-tile crop.
+        let reach = if weight <= 1.0 {
+            1.0
+        } else {
+            wide::MITER_LIMIT
+        };
+        let pad = (2.0 + 0.5 * f64::from(weight) * f64::from(reach)) / pctx.scale_ratio;
+        if x + (rx + pad) < pctx.viewport.left
+            || x - (rx + pad) > pctx.viewport.right
+            || y + (ry + pad) < pctx.viewport.top
+            || y - (ry + pad) > pctx.viewport.bottom
         {
             // Circle is entirely outside viewport; skip painting it. There are no more stateful RNG
-            // calls past this point, so we can bail entirely, skipping `dt.stroke` (vast majority of
+            // calls past this point, so we can bail entirely, skipping rasterization (vast majority of
             // time spent) and also the trigonometric functions (not nearly as expensive but do show up
             // on the profile).
             return;
@@ -1701,34 +1884,35 @@ fn draw_clean_circle<PM: PaintMode>(
         let num_steps = (r * pi(2.0) / w(0.0005)).max(pctx.min_circle_steps);
         let step = pi(2.0) / num_steps;
 
-        let mut pb = PathBuilder::new();
-        let mut theta = 0.0;
-        while theta < pi(2.0) {
-            let x = (x - pctx.viewport.left + rx * theta.cos()) as f32 * pctx.scale_ratio;
-            let y = (y - pctx.viewport.top + ry * theta.sin()) as f32 * pctx.scale_ratio;
-            if theta == 0.0 {
-                pb.move_to(x, y);
-            } else {
-                pb.line_to(x, y);
+        let vertex = |t: f64| {
+            let scale = |v: f64| (v * pctx.scale_ratio) as f32;
+            (scale(x + rx * t.cos()), scale(y + ry * t.sin()))
+        };
+        if weight <= 1.0 {
+            hairline::ring(dt, pctx.frame, source, weight, step, vertex);
+        } else {
+            let points = &mut pctx.raster.points;
+            points.clear();
+            points.reserve(num_steps.ceil() as usize);
+            let mut theta = 0.0;
+            while theta < pi(2.0) {
+                points.push(vertex(theta));
+                theta += step;
             }
-            theta += step;
+            let frame = pctx.frame;
+            let clip = wide::Clip {
+                x: frame.left..frame.left + dt.width(),
+                y: frame.top..frame.top + dt.height(),
+            };
+            let mut pen = hairline::Pen::new(dt, frame, source, 1.0);
+            pctx.raster.coverage(weight, clip, |x, y, alpha, pair| {
+                pen.wide(x, y, alpha, pair)
+            });
         }
-        pb.close();
-        let path = pb.finish();
-
-        dt.stroke(
-            &path,
-            source,
-            &StrokeStyle {
-                width: stroke_weight as f32 * pctx.scale_ratio,
-                ..StrokeStyle::default()
-            },
-            &DrawOptions::new(),
-        );
     }
 }
 
-fn as_image(dt: &DrawTarget) -> raqote::Image {
+fn as_image(dt: &DrawTarget) -> raqote::Image<'_> {
     raqote::Image {
         width: dt.width(),
         height: dt.height(),
@@ -1768,36 +1952,59 @@ pub fn draw<F: FnMut(Frame)>(
     let mut bullseye_generator = BullseyeGenerator::from_traits(&traits, &mut rng);
     let color_scheme = ColorScheme::from_traits(&traits, color_db, &mut rng);
 
-    let flow_field = FlowField::build(&flow_field_spec, &traits, &mut rng);
+    let mut flow_field = LazyFlowField::build(&flow_field_spec, &traits, &mut rng);
     eprintln!("built flow field");
     let ignore_flow_field = IgnoreFlowField::build(&flow_field_spec, &mut rng);
     let start_points = StartPointGroups::build(traits.structure, &mut rng);
 
-    let grouped_flow_lines =
-        GroupedFlowLines::build(flow_field, ignore_flow_field, start_points, &mut rng);
-    let mut sectors: Sectors = build_sectors(config);
+    let (curve_length, groups) = plan_lines(start_points, ignore_flow_field, &mut rng);
+    let mut sectors = build_sectors(config);
     let mut colors_used = ColorsUsed::new();
-    let (mut points, group_sizes) = Points::build(
+    let (mut points, group_sizes) = Points::place(
         &traits,
         color_db,
-        grouped_flow_lines,
+        groups.into_iter(),
+        |group, emit| {
+            // Bound temporary curves without splitting logical groups or
+            // changing their per-group color, scale and animation boundaries.
+            const BATCH: usize = 128;
+            for batch in group.starts.chunks(BATCH) {
+                for line in GroupedFlowLines::build_group(
+                    batch,
+                    curve_length,
+                    &mut flow_field,
+                    &ignore_flow_field,
+                    group.ignore,
+                ) {
+                    emit(line);
+                }
+            }
+        },
         &color_scheme,
         &color_change_odds,
         &spacing_spec,
         &mut bullseye_generator,
         &mut scale_generator,
-        &mut sectors,
+        |c, points| {
+            sectors.test_and_add(c, points.len().try_into().expect("too many points"), |id| {
+                points.collider(id)
+            })
+        },
         &mut colors_used,
         &mut rng,
     );
+    drop(flow_field);
+    drop(sectors);
     eprintln!("laid out points");
     let num_points = points.0.len();
     let mut ring_counts_used = BTreeMap::new();
-    for pt in &points.0 {
+    for pt in points.0.slice().iter() {
         *ring_counts_used.entry(pt.num_drawn_rings()).or_default() += 1;
     }
 
-    let () = adjust_draw_radius(config, points.0.as_mut_slice());
+    if config.inflate_draw_radius {
+        points.0.inflate(w(0.00041));
+    }
     let stack_offset = StackOffset::build(&traits, &mut rng);
 
     let batch_sizes = match config.animate {
@@ -1824,7 +2031,7 @@ pub fn draw<F: FnMut(Frame)>(
                 config,
                 &stack_offset,
                 NormalPoints::Some {
-                    points: points.0.as_slice(),
+                    points: points.0.slice(),
                     splatter_sink: SplatterSink::Immediate,
                 },
                 &[], // no extra splatter points
@@ -1872,14 +2079,10 @@ pub fn draw<F: FnMut(Frame)>(
                 /// The RNG state after all normal points and after any splatter points that have
                 /// been painted so far.
                 rng: Rng,
-                /// Colors used by splatters only. Saved separately to preserve iteration order.
-                colors_used: ColorsUsed,
             }
-            enum Splatters {
-                Eager(EagerSplatters),
-                Deferred(Vec<Point>),
-            }
-            let mut splatters = if config.splatter_immediately {
+            // The eager preview needs a separate RNG because normal points
+            // always precede all splatters in the canonical draw order.
+            let mut preview = if config.splatter_immediately && batch_sizes.len() > 1 {
                 let layer = DrawTarget::new(fb.width(), fb.height());
                 let output_buf = DrawTarget::new(fb.width(), fb.height());
                 // Compute output state by pre-rendering all the normal points.
@@ -1893,7 +2096,7 @@ pub fn draw<F: FnMut(Frame)>(
                     config,
                     &stack_offset,
                     NormalPoints::Some {
-                        points: points.0.as_slice(),
+                        points: points.0.slice(),
                         splatter_sink: SplatterSink::Ignored,
                     },
                     &[], // no extra splatter points
@@ -1901,124 +2104,94 @@ pub fn draw<F: FnMut(Frame)>(
                     &mut ColorsUsed::new(),
                     &mut rng,
                 );
-                Splatters::Eager(EagerSplatters {
+                Some(EagerSplatters {
                     layer,
                     output_buf,
                     rng,
-                    colors_used: ColorsUsed::new(),
                 })
             } else {
-                Splatters::Deferred(Vec::new())
+                None
             };
 
             let mut frame_number = 0;
-            consume_frame(Frame {
-                dt: &fb,
-                number: Some(frame_number),
-            });
-            frame_number += 1;
-
-            let mut emit_incremental_frame =
-                |layer: &DrawTarget, splatters: Option<&mut EagerSplatters>| {
-                    assert_eq!((layer.width(), layer.height()), (fb.width(), fb.height()));
-                    superimpose(&mut fb, as_image(layer), (0, 0));
-                    let buf = match splatters {
-                        None => &mut fb,
-                        Some(splatters) => {
-                            let buf = &mut splatters.output_buf;
-                            buf.get_data_mut().copy_from_slice(fb.get_data());
-                            superimpose(buf, as_image(&splatters.layer), (0, 0));
-                            buf
-                        }
-                    };
-                    consume_frame(Frame {
-                        dt: buf,
-                        number: Some(frame_number),
-                    });
-                    frame_number += 1;
-                };
-
-            let mut points = points.0.as_slice();
-            for size in batch_sizes {
+            let mut emit = |dt: &DrawTarget| {
+                consume_frame(Frame {
+                    dt,
+                    number: Some(frame_number),
+                });
+                frame_number += 1;
+            };
+            emit(&fb);
+            let mut splatters = Vec::new();
+            let mut points = points.0.slice();
+            let batches = batch_sizes.len();
+            for (index, size) in batch_sizes.into_iter().enumerate() {
                 let (batch, rest) = points.split_at(size);
-                match &mut splatters {
-                    Splatters::Deferred(splatter_points) => {
-                        let dt = render::<paint_mode::Paint>(
+                points = rest;
+                let prev_len = splatters.len();
+                fb = render::<paint_mode::Paint>(
+                    canvas_width,
+                    Background::Previous(fb.get_data()),
+                    &traits,
+                    color_db,
+                    config,
+                    &stack_offset,
+                    NormalPoints::Some {
+                        points: batch,
+                        splatter_sink: SplatterSink::Deferred(&mut splatters),
+                    },
+                    &[],
+                    &color_scheme,
+                    &mut colors_used,
+                    &mut rng,
+                );
+                if !config.splatter_immediately {
+                    emit(&fb);
+                } else if index + 1 < batches {
+                    let preview = preview.as_mut().unwrap();
+                    if prev_len < splatters.len() {
+                        preview.layer = render::<paint_mode::Paint>(
                             canvas_width,
-                            Background::Transparent,
-                            &traits,
-                            color_db,
-                            config,
-                            &stack_offset,
-                            NormalPoints::Some {
-                                points: batch,
-                                splatter_sink: SplatterSink::Deferred(splatter_points),
-                            },
-                            &[], // no extra splatter points
-                            &color_scheme,
-                            &mut colors_used,
-                            &mut rng,
-                        );
-                        emit_incremental_frame(&dt, None);
-                    }
-                    Splatters::Eager(splatters) => {
-                        let mut these_splatters = Vec::new();
-                        let normal_layer = render::<paint_mode::Paint>(
-                            canvas_width,
-                            Background::Transparent,
-                            &traits,
-                            color_db,
-                            config,
-                            &stack_offset,
-                            NormalPoints::Some {
-                                points: batch,
-                                splatter_sink: SplatterSink::Deferred(&mut these_splatters),
-                            },
-                            &[], // no extra splatter points
-                            &color_scheme,
-                            &mut colors_used,
-                            &mut rng,
-                        );
-                        let splatter_layer = render::<paint_mode::Paint>(
-                            canvas_width,
-                            Background::Transparent,
+                            Background::Previous(preview.layer.get_data()),
                             &traits,
                             color_db,
                             config,
                             &stack_offset,
                             NormalPoints::None,
-                            &these_splatters,
+                            &splatters[prev_len..],
                             &color_scheme,
-                            &mut splatters.colors_used,
-                            &mut splatters.rng,
+                            &mut ColorsUsed::new(),
+                            &mut preview.rng,
                         );
-                        superimpose(&mut splatters.layer, as_image(&splatter_layer), (0, 0));
-                        emit_incremental_frame(&normal_layer, Some(splatters));
                     }
+                    preview
+                        .output_buf
+                        .get_data_mut()
+                        .copy_from_slice(fb.get_data());
+                    superimpose(&mut preview.output_buf, as_image(&preview.layer), (0, 0));
+                    emit(&preview.output_buf);
                 }
-                points = rest;
             }
-
-            // Finish processing splatters: either render them all if they were deferred, or
-            // register their colors used now that we've gotten all the normal points' colors.
-            match splatters {
-                Splatters::Eager(splatters) => colors_used.extend(&splatters.colors_used),
-                Splatters::Deferred(splatter_points) => {
-                    let dt = render::<paint_mode::Paint>(
-                        canvas_width,
-                        Background::Transparent,
-                        &traits,
-                        color_db,
-                        config,
-                        &stack_offset,
-                        NormalPoints::None,
-                        splatter_points.as_slice(),
-                        &color_scheme,
-                        &mut colors_used,
-                        &mut rng,
-                    );
-                    emit_incremental_frame(&dt, None);
-                }
+            // Paint the final splatters directly over the completed normal
+            // points in both modes. This also returns the actual last frame.
+            drop(preview);
+            if !splatters.is_empty() {
+                fb = render::<paint_mode::Paint>(
+                    canvas_width,
+                    Background::Previous(fb.get_data()),
+                    &traits,
+                    color_db,
+                    config,
+                    &stack_offset,
+                    NormalPoints::None,
+                    &splatters,
+                    &color_scheme,
+                    &mut colors_used,
+                    &mut rng,
+                );
+            }
+            if !config.splatter_immediately || batches != 0 {
+                emit(&fb);
             }
             fb
         }
@@ -2035,6 +2208,28 @@ pub fn draw<F: FnMut(Frame)>(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn editable_flow_field_controls_tracing() {
+        let mut rng = Rng::from_seed(b"editable");
+        let traits = Traits::from_seed(&[0; 32]);
+        let spec = FlowFieldSpec::Linear { default_theta: 0.0 };
+        let FlowField(mut grid) = FlowField::build(&spec, &traits, &mut rng);
+        grid[0][0] = pi(0.5);
+        let lines = GroupedFlowLines::build(
+            FlowField(grid),
+            IgnoreFlowField {
+                odds: 0.0,
+                default_theta: 0.0,
+            },
+            StartPointGroups(vec![vec![(LX, TY)]]),
+            &mut rng,
+        );
+        assert_eq!(
+            lines.0[0][0][1],
+            (LX + w(0.002) * cos(pi(0.5)), TY + w(0.002) * sin(pi(0.5)))
+        );
+    }
 
     /// Tests that the hard-coded values for [`SPC`], [`FLOW_FIELD_ROWS`], and [`FLOW_FIELD_COLS`]
     /// match the computed values used (either implicitly or explicitly) in the JavaScript algorithm.

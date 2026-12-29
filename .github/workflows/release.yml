@@ -66,6 +66,14 @@ jobs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Require the tag to identify the reviewed main commit
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$(gh api "repos/$GH_REPO/commits/refs/heads/main" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
       - name: Require four byte-identical pairs
         run: |
           mkdir dist
@@ -110,6 +118,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      attestations: read
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -120,8 +129,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
-          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
-          test "$(gh api "repos/$GH_REPO/immutable-releases" --jq .enabled)" = true
+          test "$(gh api "repos/$GH_REPO/commits/refs/heads/main" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
           sha256sum -c SHA256SUMS
+          for file in ./*.zip SHA256SUMS; do
+            gh attestation verify "$file" --repo "$GH_REPO" --deny-self-hosted-runners \
+              --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
+          done
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes ./*.zip SHA256SUMS

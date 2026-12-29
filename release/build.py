@@ -10,7 +10,29 @@ RUST = Path("release/rust-version").read_text().strip()
 
 
 def output(*cmd):
-    return subprocess.check_output(cmd, text=True).strip()
+    return subprocess.check_output(cmd, encoding="utf-8").strip()
+
+
+def notices(cargo, host):
+    """Collect the license texts shipped in the locked crates for this target."""
+    metadata = json.loads(output(*cargo, "metadata", "--frozen", "--format-version", "1",
+                                 "--filter-platform", host))
+    for pkg in sorted(metadata["packages"], key=lambda p: (p["name"], p["version"])):
+        if not pkg["source"]:
+            continue
+        yield f'{pkg["name"]} {pkg["version"]} ({pkg["license"]})'
+        root = Path(pkg["manifest_path"]).parent
+        texts = sorted([*root.glob("LICENSE*"), *root.glob("NOTICE*")])
+        if not texts:
+            if pkg["name"] == "sw-composite":
+                texts = [Path("release/sw-composite.txt")]
+            elif "Apache-2.0" in pkg["license"]:
+                yield "See LICENSE-APACHE."
+            else:
+                raise ValueError(f'Missing license text for {pkg["name"]}')
+        for path in texts:
+            if path.is_file():
+                yield path.read_text(encoding="utf-8")
 
 
 def main():
@@ -31,7 +53,7 @@ def main():
         raise SystemExit(f"Tag must match {tag}")
 
     flags = ["--remap-path-prefix=" + str(Path.cwd()) + "=/src",
-             "--remap-path-prefix=" + str(Path.home() / ".cargo") + "=/cargo"]
+             "--remap-path-prefix=" + str(os.getenv("CARGO_HOME", Path.home() / ".cargo")) + "=/cargo"]
     if host.endswith("-msvc"):
         flags.append("-Clink-arg=/Brepro")
     env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags),
@@ -45,15 +67,19 @@ def main():
     archive = Path("dist") / f"qql-cli-{tag}-{host}.zip"
     archive.parent.mkdir(exist_ok=True)
     # Stored entries avoid compressor differences. Fix mtimes, order and modes.
+    def write_entry(z, name, data, mode=0o100644):
+        entry = ZipInfo(name)
+        entry.create_system = 3
+        entry.external_attr = mode << 16
+        z.writestr(entry, data)
+
+    licenses = "\n\n".join(notices(cargo, host))
     with ZipFile(archive, "x") as z:
-        for path in [binary, Path("README.md"), *sorted(Path(".").glob("LICENSE-*"))]:
-            entry = ZipInfo(path.name)
-            entry.create_system = 3
-            entry.external_attr = (0o100755 if path == binary else 0o100644) << 16
-            data = path.read_bytes()
-            if path != binary:
-                data = data.replace(b"\r\n", b"\n")
-            z.writestr(entry, data)
+        write_entry(z, binary.name, binary.read_bytes(), 0o100755)
+        for path in [Path("README.md"), *sorted(Path(".").glob("LICENSE-*"))]:
+            write_entry(z, path.name, path.read_text(encoding="utf-8"))
+        write_entry(z, "release/README.md", Path("release/README.md").read_text(encoding="utf-8"))
+        write_entry(z, "THIRD-PARTY-NOTICES.txt", licenses)
     print(archive)
 
 

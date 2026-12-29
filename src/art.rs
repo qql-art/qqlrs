@@ -1898,8 +1898,8 @@ fn draw_clean_circle<PM: PaintMode>(
                 y: frame.top..frame.top + dt.height(),
             };
             let mut pen = hairline::Pen::new(dt, frame, source, 1.0);
-            pctx.raster.coverage(weight, clip, |x, y, alpha| {
-                pen.blend(x, y, u32::from(alpha), true)
+            pctx.raster.coverage(weight, clip, |x, y, alpha, pair| {
+                pen.wide(x, y, alpha, pair)
             });
         }
     }

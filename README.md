@@ -94,8 +94,8 @@ of parallelism, and save it to a temporary file:
     ;
 ```
 
-Despite rendering a 42 megapixel view into a 461 megapixel virtual canvas, this
-completes in just 1.7 seconds on my laptop, using 399 MB of RAM at peak.
+This renders a 42 megapixel crop without allocating a full 461 megapixel
+canvas.
 
 To learn about what options are available, pass `-h` to read help text, or keep
 reading this document.
@@ -361,6 +361,11 @@ produce different pixels compared with qqlrs 0.1.0.
 The [compatibility suite](compatibility/README.md) compares 348 minted QQLs
 at 800 × 1000. In the reference environment, 237 match JavaScript pixel for
 pixel. Antialiasing can vary with resolution, browser and platform.
+The [higher resolution checks](compatibility/README.md#higher-resolution-checks)
+also cover 13 marketplace seeds at 1800 × 2250 and five at 9600 × 12000.
+For wide strokes, the renderer subdivides rows near crossing edges and uses
+different rounding for direct and accumulated coverage. These choices affect
+the pixels along a ring without changing its position or color selection.
 
 ### Implementation-defined transcendentals
 
@@ -396,7 +401,7 @@ anyway, just for kicks.
 The original implementation internally shuffles lists by pairing each element
 with a uniform deviate and sorting the pairs by the deviates. However, it
 doesn't account for the possibility that two deviates might collide, which
-happens with non-negigible probability since the uniform deviates are sampled
+happens with non-negligible probability since the uniform deviates are sampled
 from a space of size 2^32.
 
 When two such deviates collide, the sort order under the original algorithm is

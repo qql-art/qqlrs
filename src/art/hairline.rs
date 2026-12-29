@@ -90,12 +90,30 @@ impl<'a> Pen<'a> {
             };
             let split = slope == 0;
             let mut pixel = self.pixels[first];
-            self.mix(&mut pixel, (255 - frac) * length >> 6, split);
+            self.mix(&mut pixel, ((255 - frac) * length) >> 6, split);
             self.pixels[first] = pixel;
             let mut pixel = self.pixels[second];
-            self.mix(&mut pixel, frac * length >> 6, split);
+            self.mix(&mut pixel, (frac * length) >> 6, split);
             self.pixels[second] = pixel;
         }
+    }
+
+    // Wide strokes only. The rasterizer already clipped this pixel to the
+    // tile. Match SkFastFourByteInterp's 0..256 scale and single rounding.
+    pub(super) fn wide(&mut self, x: i32, y: i32, alpha: u8, pair: bool) {
+        let coverage = u32::from(alpha);
+        if !pair {
+            return self.blend(x, y, coverage, true);
+        }
+        let (x, y) = (x - self.frame.left, y - self.frame.top);
+        debug_assert!((0..self.width).contains(&x) && (0..self.height).contains(&y));
+        debug_assert_eq!(self.color[0], 255);
+        let dst = &mut self.pixels[y as usize * self.width as usize + x as usize];
+        let s = coverage + (coverage >> 7);
+        let mix = |src: u32, bg: u32| -> u32 { (src * s + bg * (256 - s)) >> 8 };
+        let ag = mix(self.pairs[0], (*dst >> 8) & 0x00ff00ff);
+        let rb = mix(self.pairs[1], *dst & 0x00ff00ff);
+        *dst = ((ag & 0x00ff00ff) << 8) | (rb & 0x00ff00ff);
     }
 
     pub(super) fn blend(&mut self, x: i32, y: i32, coverage: u32, split: bool) {
@@ -118,13 +136,14 @@ impl<'a> Pen<'a> {
     fn line(&mut self, mut a: (f32, f32), mut b: (f32, f32)) {
         let right = self.frame.width as f32 + 1.;
         let bottom = self.frame.height as f32 + 1.;
-        if a.0.min(b.0) < -1. || a.1.min(b.1) < -1. || a.0.max(b.0) > right || a.1.max(b.1) > bottom
+        if (a.0.min(b.0) < -1.
+            || a.1.min(b.1) < -1.
+            || a.0.max(b.0) > right
+            || a.1.max(b.1) > bottom)
+            && (!clip(&mut a.1, &mut a.0, &mut b.1, &mut b.0, bottom)
+                || !clip(&mut a.0, &mut a.1, &mut b.0, &mut b.1, right))
         {
-            if !clip(&mut a.1, &mut a.0, &mut b.1, &mut b.0, bottom)
-                || !clip(&mut a.0, &mut a.1, &mut b.0, &mut b.1, right)
-            {
-                return;
-            }
+            return;
         }
         let fixed = |(x, y): (f32, f32)| ((x * 64.) as i32, (y * 64.) as i32);
         self.segment(fixed(a), fixed(b))
@@ -195,7 +214,7 @@ impl<'a> Pen<'a> {
             let frac = ((center >> 8) & 255) as u32;
             for (row, amount) in [((center >> 16) - 1, 255 - frac), (center >> 16, frac)] {
                 let (x, y) = orient((col, row as i32));
-                self.blend(x, y, amount * length >> 6, slope == 0 || split);
+                self.blend(x, y, (amount * length) >> 6, slope == 0 || split);
             }
         }
     }

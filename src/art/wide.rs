@@ -134,7 +134,7 @@ fn ceil(v: i64) -> i64 {
     (v + ONE - 1) >> 16
 }
 fn triangle(base: i64, dy: i64) -> i64 {
-    ((base >> 11) * (base >> 11) * (dy >> 11) >> 8) & 255
+    (((base >> 11) * (base >> 11) * (dy >> 11)) >> 8) & 255
 }
 
 // Area excluded by a sloped edge, measured from the left of a pixel.
@@ -149,14 +149,14 @@ fn outside(lo: i64, hi: i64, dy: i64, full: i64, overlap: bool) -> i64 {
     let n = ceil(hi) - (lo >> 16);
     if n == 1 {
         if overlap {
-            return ((lo + hi) >> 9) * full >> 8;
+            return (((lo + hi) >> 9) * full) >> 8;
         }
         let inside = (2 * ONE - lo - hi) >> 9;
         return full
             - if full == 255 {
                 inside
             } else {
-                inside * full >> 8
+                (inside * full) >> 8
             };
     }
     if n == 2 {
@@ -167,18 +167,25 @@ fn outside(lo: i64, hi: i64, dy: i64, full: i64, overlap: bool) -> i64 {
         };
     }
     if hi <= ONE {
-        return ((hi * dy >> 16) * hi) >> 25;
+        return (((hi * dy) >> 16) * hi) >> 25;
     }
     if lo >= 0 {
         return full - triangle(ONE - lo, dy);
     }
-    ((((hi - ONE) * dy >> 16) + (dy >> 1)) >> 8).clamp(0, full)
+    (((((hi - ONE) * dy) >> 16) + (dy >> 1)) >> 8).clamp(0, full)
 }
+#[derive(Default, Clone, Copy)]
+struct Coverage {
+    alpha: u8,
+    // Full-height, two-pixel edge spans use Canvas's direct interpolation.
+    pair: bool,
+}
+
 // Quarter-row spans can overlap. Accumulate first, then composite each pixel
 // once. Keeping a range on each side of the ring skips the transparent hole.
 // A span crossing the midpoint belongs to the left range in its entirety.
 struct Row<'a> {
-    line: &'a mut [u8],
+    line: &'a mut [Coverage],
     base: i64,
     touched: [Range<usize>; 2],
 }
@@ -214,6 +221,9 @@ impl Row<'_> {
         let range = &mut self.touched[usize::from(lo >= line.len() / 2)];
         range.start = range.start.min(lo);
         range.end = range.end.max(hi);
+        let direct = shift == 0 && !overlap;
+        let left_pair = direct && ceil(ll) - (l >> 16) == 2;
+        let right_pair = direct && ceil(rr) - (r >> 16) == 2;
         for (col, slot) in (from..to).zip(&mut line[lo..hi]) {
             let x = col * ONE;
             // Both sloped edges are outside this pixel for the whole step.
@@ -224,23 +234,31 @@ impl Row<'_> {
                 if full == 255 {
                     v
                 } else {
-                    v * full >> 8
+                    (v * full) >> 8
                 }
             } else {
                 full - outside(l - x, ll - x, left.dy, full, overlap)
                     - outside(x + ONE - rr, x + ONE - r, right.dy, full, overlap)
             };
-            *slot = slot.saturating_add(alpha.clamp(0, 255) as u8);
+            slot.alpha = slot.alpha.saturating_add(alpha.clamp(0, 255) as u8);
+            slot.pair = (left_pair && x < ll) || (right_pair && x + ONE > r);
         }
     }
 
-    fn flush(&mut self, y: i32, mask: bool, emit: &mut impl FnMut(i32, i32, u8)) {
+    fn flush(
+        &mut self,
+        y: i32,
+        mask: bool,
+        full_row: bool,
+        emit: &mut impl FnMut(i32, i32, u8, bool),
+    ) {
         // Avoid visiting the same pixel twice if the ranges meet near a pole.
         self.touched[1].start = self.touched[1].start.max(self.touched[0].end);
         for range in &mut self.touched {
             for i in range.clone() {
-                let mut v = std::mem::take(&mut self.line[i]);
-                if !mask {
+                let Coverage { alpha: mut v, pair } = std::mem::take(&mut self.line[i]);
+                // Only accumulated runs snap near-transparent or opaque values.
+                if !mask && !full_row {
                     if v < 8 {
                         continue;
                     }
@@ -249,7 +267,7 @@ impl Row<'_> {
                     }
                 }
                 if v > 0 {
-                    emit(self.base as i32 + i as i32, y, v);
+                    emit(self.base as i32 + i as i32, y, v, pair && !mask);
                 }
             }
             *range = self.line.len()..0;
@@ -270,11 +288,16 @@ pub(super) struct Rasterizer {
     inner: Vec<Point>,
     edges: Vec<Edge>,
     active: Vec<Edge>,
-    line: Vec<u8>,
+    line: Vec<Coverage>,
 }
 
 impl Rasterizer {
-    pub(super) fn coverage(&mut self, width: f32, clip: Clip, mut emit: impl FnMut(i32, i32, u8)) {
+    pub(super) fn coverage(
+        &mut self,
+        width: f32,
+        clip: Clip,
+        mut emit: impl FnMut(i32, i32, u8, bool),
+    ) {
         let (a, b) = (&mut self.outer, &mut self.inner);
         outlines(&self.points, width * 0.5, a, b);
         if a.is_empty() {
@@ -343,7 +366,7 @@ impl Rasterizer {
         let mut y = all[0].top;
         let len = (r - l) as usize;
         if self.line.len() < len {
-            self.line.resize(len, 0);
+            self.line.resize(len, Coverage::default());
         }
         let mut row = Row {
             line: &mut self.line[..len],
@@ -366,7 +389,14 @@ impl Rasterizer {
             for e in active.iter() {
                 next = next.min(e.bottom)
             }
-            if next - y == 3 {
+            // Skia checks newly inserted edges for a crossing one pixel
+            // ahead. Split at the next quarter row even if the segment ends
+            // before the predicted crossing. This affects the entire row.
+            let crosses = |pair: &[Edge]| {
+                let (a, b) = (&pair[0], &pair[1]);
+                (a.top == y || b.top == y) && a.x + a.dx > b.x + b.dx
+            };
+            if next - y == 3 || (next - y > 1 && active.windows(2).any(crosses)) {
                 next = y + 1
             }
             // Each step integrates a whole, half or quarter pixel of height.
@@ -388,7 +418,7 @@ impl Rasterizer {
             }
             active.retain(|e| e.bottom > next);
             if next % 4 == 0 || active.is_empty() && pending.is_empty() {
-                row.flush((y >> 2) as i32, mask, &mut emit);
+                row.flush((y >> 2) as i32, mask, shift == 0, &mut emit);
             }
             y = next;
         }
@@ -420,7 +450,7 @@ mod tests {
                     x: -200..400,
                     y: -200..400,
                 },
-                |x, y, v| {
+                |x, y, v, _| {
                     if (0..256).contains(&x) && (0..256).contains(&y) {
                         whole[(y * 256 + x) as usize] = v;
                     }
@@ -435,7 +465,7 @@ mod tests {
                             x: x.clone(),
                             y: y.clone(),
                         },
-                        |i, j, v| {
+                        |i, j, v, _| {
                             assert!(x.contains(&i) && y.contains(&j));
                             let slot = &mut tiles[(j * 256 + i) as usize];
                             assert_eq!(*slot, 0);
@@ -445,6 +475,50 @@ mod tests {
                 }
             }
             assert!(whole == tiles, "radius {radius}, width {width}");
+        }
+    }
+
+    #[test]
+    fn print_edges_match_chrome() {
+        // CPU Canvas2D, #5773bb over #e5bcba. The first pixel needs a
+        // quarter-row split, the second a directly blended two-pixel edge.
+        use crate::art::hairline::{Frame, Pen};
+        use raqote::{DrawTarget, SolidSource};
+        for (radius, x, y, expected) in [(53.41, 142, 178, 0xff7a85ba), (75.41, 63, 86, 0xff5a74ba)]
+        {
+            let mut r = Rasterizer::default();
+            let mut t: f64 = 0.;
+            while t < TAU {
+                r.points.push((
+                    (126.783 + radius * t.cos()) as f32,
+                    (127.423 + radius * 1.005 * t.sin()) as f32,
+                ));
+                t += TAU / (radius * TAU / 4.8);
+            }
+            let mut dt = DrawTarget::new(1, 1);
+            dt.get_data_mut()[0] = 0xffe5bcba;
+            let frame = Frame {
+                width: 256,
+                height: 256,
+                left: x,
+                top: y,
+            };
+            let color = SolidSource {
+                r: 87,
+                g: 115,
+                b: 187,
+                a: 255,
+            };
+            let mut pen = Pen::new(&mut dt, frame, &color, 1.);
+            r.coverage(
+                1.274,
+                Clip {
+                    x: x..x + 1,
+                    y: y..y + 1,
+                },
+                |x, y, v, pair| pen.wide(x, y, v, pair),
+            );
+            assert_eq!(dt.get_data()[0], expected);
         }
     }
 
@@ -486,7 +560,7 @@ mod tests {
                     x: 0..256,
                     y: 0..256,
                 },
-                |x, y, v| {
+                |x, y, v, _| {
                     total += u32::from(v);
                     if y == 127 {
                         center.push((x, v))
@@ -538,13 +612,15 @@ mod tests {
                     x: -512..1024,
                     y: -512..1024,
                 },
-                |x, y, a| {
+                |x, y, a, pair| {
                     if clip.x.contains(&x) && clip.y.contains(&y) {
-                        full.push((x, y, a))
+                        full.push((x, y, a, pair))
                     }
                 },
             );
-            r.coverage(w as f32, clip, |x, y, a| clipped.push((x, y, a)));
+            r.coverage(w as f32, clip, |x, y, a, pair| {
+                clipped.push((x, y, a, pair))
+            });
             assert!(
                 full == clipped,
                 "{i} {radius} {w} {:?} {:?}",

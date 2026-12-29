@@ -60,3 +60,9 @@ test("compare decoded pixels across PNG encodings, invalidate on input change", 
   assert.deepEqual(changes(next, ref), ["rs"]);
   assert.throws(() => analyze(root, 1, 16, 8));
 });
+
+test("partial blocks include the last two rows and rightmost column", () => {
+  const a = Buffer.alloc(9 * 10 * 4), b = Buffer.from(a);
+  a[a.length - 4] = 120;
+  assert.deepEqual(blocks(a, b, 9, 10), { coarse: 120 / 270, peak: 60 });
+});

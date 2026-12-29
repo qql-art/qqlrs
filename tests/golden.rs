@@ -21,8 +21,10 @@ fn test_golden(seed: [u8; 32]) -> anyhow::Result<()> {
     ]);
 
     let color_db = qql::color::ColorDb::from_bundle();
-    let mut config = qql::config::Config::default();
-    config.chunks = "2x2".parse().unwrap();
+    let config = qql::config::Config {
+        chunks: "2x2".parse().unwrap(),
+        ..Default::default()
+    };
 
     let canvas = qql::art::draw(&seed, &color_db, &config, GOLDEN_WIDTH, |_| {}).canvas;
     if std::env::var_os(ENV_UPDATE_GOLDENS).is_some_and(|v| !v.is_empty()) {
@@ -33,7 +35,7 @@ fn test_golden(seed: [u8; 32]) -> anyhow::Result<()> {
 }
 
 fn write_golden(dt: &DrawTarget, golden_filepath: &Path) -> anyhow::Result<()> {
-    dt.write_png(&golden_filepath)
+    dt.write_png(golden_filepath)
         .context("Failed to write golden PNG")
 }
 

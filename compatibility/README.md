@@ -39,7 +39,7 @@ File metadata and compression choices do not affect the results.
 ## Check Rust without a browser
 
 After `npm ci --ignore-scripts`, run `npm run native` from this directory.
-This is also the CI check. It builds the current CLI, renders each seed
+This is also the CI check. It builds the current CLI, renders each minted seed
 to a temporary PNG and compares the decoded RGBA hash with the reviewed
 Rust output in `baseline.json`. It needs neither Chrome nor the monorepo.
 Use the full comparison above to evaluate changes against JavaScript.
@@ -79,7 +79,46 @@ the generated PNGs in git.
 
 ## Reference results
 
-At block 26639297 on Chrome 159.0.8154.107, macOS arm64, qqlrs 0.2.0
+At block 26639297 on Chrome 159.0.8154.113, macOS arm64, qqlrs 0.2.0
 matched 237 of 348 images exactly. Mean absolute RGBA channel error was
-0.00001117 on a 0–255 scale. Of the 8,472 differing pixels, 8,156 had a maximum
+0.00000984 on a 0–255 scale. Of the 8,004 differing pixels, 7,817 had a maximum
 channel error of one. These measurements apply to the reference environment.
+
+## Higher resolution checks
+
+`npm run native` also checks 13 public marketplace seeds at 1800 × 2250.
+The sample numbers in [marketplace.json](marketplace.json) are local review
+IDs, independent of token IDs. Each row pins the seed and SHA-256 of decoded
+Rust RGBA bytes. No live marketplace access is required. The selection covers
+wide strokes, dense and empty layouts, and seeds with and without the usual
+`ffff1` marker. Sample 4 has 447,258 accepted points and sample 104 has none.
+
+Run `npm run native -- --print` separately for the five 9600 × 12000
+fingerprints. This serial check uses the single-chunk CLI. Each raw image
+occupies about 439 MiB, with additional memory needed to decode the PNG.
+The print hashes were recorded using `--chunks 2x4`, so the check also
+detects differences between these two layouts. Review any mismatch against
+the original JS at the same width before changing a fingerprint.
+
+### Wide stroke verification
+
+We selected 32 of 128 published seeds for site-resolution comparisons,
+eight each from the newest, oldest, lowest-price and highest-price groups.
+The five cases with the most differing pixels at width 1800 in f956cd1
+(samples 70, 100, 33, 6 and 101) also served as print stress tests.
+Both Rust builds used the same JS references from Chrome 159.0.8154.113
+on macOS arm64 with GPU acceleration disabled.
+
+| Comparison with JS | Before (f956cd1) | Revised wide strokes |
+|---|---:|---:|
+| Changed pixels across 32 site images (129,600,000 pixels) | 176,284 | 93,535 |
+| Maximum channel error at site resolution | 64 | 18 |
+| Changed pixels across five prints (576,000,000 pixels) | 21,677,434 | 962,731 |
+| Print pixels with any channel error above 32 | 172,299 | 23 |
+| Maximum channel error at print resolution | 176 | 42 |
+
+The site and print samples are intentionally different. These counts measure
+improvement on each fixed set and do not estimate the error rate of a random
+QQL. Wide stroke coverage and rounding can still differ from Chrome, especially
+near clipped contours. The block diagnostic includes partial blocks along the
+right and bottom edges, weighted by area.

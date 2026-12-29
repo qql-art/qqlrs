@@ -153,27 +153,50 @@ impl PaintPoint {
 mod tests {
     use super::*;
 
+    fn append(points: &mut Storage, i: usize, n: f64) {
+        points.push(
+            Point {
+                position: (i as f64, 0.125),
+                scale: n,
+                primary_color: Hsb(0.0, 100.0, 50.0),
+                secondary_color: Hsb(240.0, 100.0, 100.0),
+                bullseye: Bullseye {
+                    density: 0.375,
+                    rings: 3,
+                },
+            },
+            n + 0.25,
+        );
+    }
+
+    #[test]
+    fn page_local_offsets_survive_more_than_u16_max_runs() {
+        let mut points = Storage::default();
+        let count = usize::from(u16::MAX) + 2 * PAGE_SIZE;
+        for i in 0..count {
+            append(&mut points, i, i as f64);
+        }
+        assert_eq!(points.runs.len(), count);
+        // Start partway through a page and cross multiple pages, including
+        // the boundary where an absolute u16 run index would wrap.
+        let start = usize::from(u16::MAX) - PAGE_SIZE - 3;
+        let (_, tail) = points.slice().split_at(start);
+        assert_eq!(tail.iter().count(), count - start);
+        for (i, point) in (start..count).zip(tail.iter()) {
+            assert_eq!(point.scale, i as f64);
+            assert_eq!(points.collider(i as u32).radius, i as f64 + 0.25);
+        }
+    }
+
     #[test]
     fn page_boundaries_preserve_runs_and_animation_slices() {
         assert_eq!(std::mem::size_of::<Stored>(), 24);
         let mut points = Storage::default();
         for i in 0..PAGE_SIZE * 3 {
             // Change every point on the first page, then share one run across
-            // both page breaks. The last run index exceeds one page.
+            // both page breaks.
             let n = i.min(PAGE_SIZE - 1) as f64;
-            points.push(
-                Point {
-                    position: (i as f64, 0.125),
-                    scale: n,
-                    primary_color: Hsb(0.0, 100.0, 50.0),
-                    secondary_color: Hsb(240.0, 100.0, 100.0),
-                    bullseye: Bullseye {
-                        density: 0.375,
-                        rings: 3,
-                    },
-                },
-                n + 0.25,
-            );
+            append(&mut points, i, n);
         }
         assert_eq!(points.runs.len(), PAGE_SIZE);
         let (_, tail) = points.slice().split_at(PAGE_SIZE - 1);

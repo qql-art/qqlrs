@@ -53,7 +53,8 @@ export function changes(row, prior) {
 // Compare mean RGB in 8x8 blocks to de-emphasize individual edge pixels.
 // No threshold from this diagnostic participates in exact equality.
 export function blocks(js, rs, width, height) {
-  assert.equal((width % 8) + (height % 8), 0);
+  assert.equal(js.length, width * height * 4);
+  assert.equal(rs.length, js.length);
   let sum = 0,
     peak = 0;
   for (let y = 0; y < height; y += 8)
@@ -61,15 +62,17 @@ export function blocks(js, rs, width, height) {
       let r = 0,
         g = 0,
         b = 0;
-      for (let j = y; j < y + 8; j++) {
-        for (let i = (j * width + x) * 4, end = i + 32; i < end; i += 4) {
+      // Partial blocks contribute in proportion to their area to the mean.
+      const w = Math.min(8, width - x), h = Math.min(8, height - y);
+      for (let j = y; j < y + h; j++) {
+        for (let i = (j * width + x) * 4, end = i + w * 4; i < end; i += 4) {
           r += js[i] - rs[i];
           g += js[i + 1] - rs[i + 1];
           b += js[i + 2] - rs[i + 2];
         }
       }
       sum += Math.abs(r) + Math.abs(g) + Math.abs(b);
-      peak = Math.max(peak, Math.abs(r), Math.abs(g), Math.abs(b));
+      peak = Math.max(peak, Math.max(Math.abs(r), Math.abs(g), Math.abs(b)) / (w * h));
     }
-  return { coarse: sum / (width * height * 3), peak: peak / 64 };
+  return { coarse: sum / (width * height * 3), peak };
 }

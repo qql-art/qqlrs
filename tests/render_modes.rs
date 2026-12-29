@@ -78,3 +78,58 @@ fn small_crop_below_the_old_fixed_point_limit() {
     let data = draw(&seed, &ColorDb::from_bundle(), &config, 8_000_000, |_| {});
     assert_eq!(data.canvas.get_data()[0], 0xff584332);
 }
+
+#[test]
+fn empty_layout_animates_only_the_background() {
+    let seed = hex!("547263cb2ddea3e6f83a05c06ef0ddfcbef529306ee69f162e49ffff14e928c0");
+    let db = ColorDb::from_bundle();
+    let still = draw(&seed, &db, &Config::default(), 80, |_| {});
+    assert_eq!(still.num_points, 0);
+    assert!(still.ring_counts_used.is_empty());
+    for eager in [true, false] {
+        let config = Config {
+            animate: Animation::Points { step: 1023 },
+            splatter_immediately: eager,
+            ..Default::default()
+        };
+        let mut frames = 0;
+        let result = draw(&seed, &db, &config, 80, |frame| {
+            assert_eq!(frame.number, Some(frames));
+            same_pixels(still.canvas.get_data(), frame.dt.get_data());
+            frames += 1;
+        });
+        assert_eq!(frames, if eager { 1 } else { 2 });
+        same_pixels(still.canvas.get_data(), result.canvas.get_data());
+    }
+}
+
+#[test]
+fn animation_batch_crossing_two_page_breaks_matches_smaller_batches() {
+    let seed = hex!("8d92ef3344fcbe73dfd2abb92c1932c17981ed810c81e213a2fcffff10e12328");
+    let db = ColorDb::from_bundle();
+    for eager in [false, true] {
+        let frames = |step, chunks: &str| {
+            let config = Config {
+                animate: Animation::Points { step },
+                chunks: chunks.parse().unwrap(),
+                splatter_immediately: eager,
+                ..Default::default()
+            };
+            let mut frames = Vec::new();
+            let result = draw(&seed, &db, &config, 160, |frame| {
+                frames.push(frame.dt.get_data().to_vec());
+            });
+            assert_eq!(result.num_points, 3917);
+            frames
+        };
+        let small = frames(1023, "1x1");
+        let large = frames(3069, "2x2");
+        // After 3069 points the two animations have the same remaining
+        // batch, followed by a separate splatter frame in deferred mode.
+        assert_eq!(small.len(), large.len() + 2);
+        assert_ne!(large[0], large[1]);
+        for (a, b) in small[3..].iter().zip(&large[1..]) {
+            same_pixels(a, b);
+        }
+    }
+}

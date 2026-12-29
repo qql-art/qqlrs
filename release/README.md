@@ -60,10 +60,22 @@ within that run. Hosted images and platform SDKs change over time, so
 rebuilding months later may produce different bytes. Different platforms
 also produce different executables.
 
+## Updating GitHub Actions
+
+The workflows use full version tags. GitHub resolves them through
+[`actions.lock`](../.github/workflows/actions.lock), which records each
+commit and the IDs of its upstream repository and owner.
+
+Install the generator with `gh extension install github/gh-actions-lock`.
+After changing a workflow dependency, run `gh actions-lock` at the repository
+root and commit the generated lockfile with the workflow. Review the diff
+against the upstream release, including any changes to repository or owner
+IDs. Run `gh actions-lock --verify` to check the pins without updating them.
+
 ## Maintainer checklist
 
 1. Review the [workflow](../.github/workflows/release.yml), dependency
-   changes and action commit pins. Confirm that both PR workflows pass.
+   changes and `actions.lock`. Confirm that both PR workflows pass.
    The `verified` Actions artifact is a rehearsal and expires after 14 days.
 2. Before tagging, restrict creation, updates and deletion of `v*` tags to
    trusted release maintainers. Enable **immutable releases** in the repository

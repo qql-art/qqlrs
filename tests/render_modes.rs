@@ -133,3 +133,42 @@ fn animation_batch_crossing_two_page_breaks_matches_smaller_batches() {
         }
     }
 }
+
+#[test]
+fn deep_zoom_preserves_miter_tips_across_tile_boundaries() {
+    use qql::config::FractionalViewport;
+    let db = ColorDb::from_bundle();
+    // The rightmost corner of a thick, eight-sided ring extends past its
+    // nominal radius plus half the stroke width. Cut through that corner.
+    for (width, x, y) in [
+        (1_048_576, 1_013_716.0, 873_906.0),
+        (460_800, 445_482.0, 384_040.0),
+    ] {
+        let w = f64::from(width);
+        let h = w * 1.25;
+        let crop = |left, size, chunks: &str| {
+            let cfg = Config {
+                viewport: Some(FractionalViewport::from_whlt(
+                    size / w,
+                    256.0 / h,
+                    left / w,
+                    (y - 128.0) / h,
+                )),
+                chunks: chunks.parse().unwrap(),
+                ..Default::default()
+            };
+            draw(&SEED_219, &db, &cfg, width, |_| {}).canvas
+        };
+        let whole = crop(x - 128.0, 256.0, "1x1");
+        let tiled = crop(x - 128.0, 256.0, "2x1");
+        same_pixels(whole.get_data(), tiled.get_data());
+        let right = crop(x, 128.0, "1x1");
+        for (row, half) in whole
+            .get_data()
+            .chunks_exact(256)
+            .zip(right.get_data().chunks_exact(128))
+        {
+            same_pixels(&row[128..], half);
+        }
+    }
+}

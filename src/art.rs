@@ -1861,7 +1861,14 @@ fn draw_clean_circle<PM: PaintMode>(
 
     if let Some(dt) = PM::as_draw_target(&mut pctx.maybe_draw_target) {
         let weight = (stroke_weight * pctx.scale_ratio) as f32;
-        let pad = (2.0 + weight as f64 * 0.5) / pctx.scale_ratio;
+        // A miter can project beyond the stroke's half-width. Account for
+        // the outline before rejecting a ring, even on a single-tile crop.
+        let reach = if weight <= 1.0 {
+            1.0
+        } else {
+            wide::MITER_LIMIT
+        };
+        let pad = (2.0 + 0.5 * f64::from(weight) * f64::from(reach)) / pctx.scale_ratio;
         if x + (rx + pad) < pctx.viewport.left
             || x - (rx + pad) > pctx.viewport.right
             || y + (ry + pad) < pctx.viewport.top

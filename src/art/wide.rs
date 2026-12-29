@@ -7,6 +7,10 @@ use std::ops::Range;
 type Point = (f32, f32);
 const ONE: i64 = 65536;
 
+// Canvas's default miter limit, measured in half-widths from a vertex.
+// Keep the early viewport rejection and the generated outline in agreement.
+pub(super) const MITER_LIMIT: f32 = 10.0;
+
 fn offset(p: Point, n: Point, k: f32) -> Point {
     (p.0 + n.0 * k, p.1 + n.1 * k)
 }
@@ -49,13 +53,19 @@ fn outlines(points: &[Point], radius: f32, outer: &mut Vec<Point>, inner: &mut V
     }
     inner.reverse();
 }
-fn join(a: &mut [Point], b: &mut Vec<Point>, v: Point, n: Point, m: Point, r: f32) {
+fn join(a: &mut Vec<Point>, b: &mut Vec<Point>, v: Point, n: Point, m: Point, r: f32) {
     let dot = n.0 * m.0 + n.1 * m.1;
     if (1. - dot).abs() <= 1. / 4096. {
         return;
     }
-    let mid = scaled((n.0 + m.0, n.1 + m.1), r / ((1. + dot) * 0.5).sqrt());
-    *a.last_mut().unwrap() = offset(v, mid, 1.);
+    let cos_half = ((1. + dot) * 0.5).sqrt();
+    if cos_half >= MITER_LIMIT.recip() {
+        let mid = scaled((n.0 + m.0, n.1 + m.1), r / cos_half);
+        *a.last_mut().unwrap() = offset(v, mid, 1.);
+    } else {
+        // Bevel instead of extending an unbounded miter at a sharp turn.
+        a.push(offset(v, m, r));
+    }
     b.push(v);
     b.push(offset(v, m, -r));
 }
@@ -429,6 +439,14 @@ impl Rasterizer {
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn near_reversal_bevels_instead_of_extending_the_miter() {
+        let mut outer = vec![(1., 0.)];
+        let mut inner = Vec::new();
+        join(&mut outer, &mut inner, (0., 0.), (1., 0.), (-1., 0.), 1.);
+        assert_eq!(outer, [(1., 0.), (-1., 0.)]);
+    }
 
     #[test]
     fn tiled_coverage_matches_full_rows() {

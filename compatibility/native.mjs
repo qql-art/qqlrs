@@ -17,7 +17,7 @@ rows.forEach((row, i) => assert.equal(row.id, i + 1));
 const samples = read("marketplace.json");
 assert.ok(samples.length > 0 && samples.some((r) => r.print));
 assert.equal(new Set(samples.map((r) => r.seed)).size, samples.length);
-const { values } = parseArgs({ options: { print: { type: "boolean" } } });
+const { values } = parseArgs({ options: { print: { type: "boolean" }, cli: { type: "string" } } });
 const cases = values.print
   ? samples.filter((r) => r.print).map((r) => ({
       label: "Print sample " + r.sample, seed: r.seed, rs: r.print, width: 9600, height: 12000,
@@ -30,7 +30,7 @@ const cases = values.print
         label: "Site sample " + r.sample, seed: r.seed, rs: r.site, width: 1800, height: 2250,
       })),
     ];
-const cli = buildCli();
+const cli = values.cli ?? buildCli();
 const run = promisify(execFile);
 const failures = [];
 const queue = cases.values();

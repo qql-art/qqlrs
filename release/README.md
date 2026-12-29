@@ -9,8 +9,10 @@ Use the version and platform in the filename to select the right download.
 | --- | --- |
 | Apple Silicon | `aarch64-apple-darwin.zip` |
 | Intel Mac | `x86_64-apple-darwin.zip` |
-| Linux x86-64 with glibc | `x86_64-unknown-linux-gnu.zip` |
+| Linux x86-64 with glibc 2.34 or newer and `libgcc_s.so.1` | `x86_64-unknown-linux-gnu.zip` |
 | Windows x86-64 | `x86_64-pc-windows-msvc.zip` |
+
+If your Linux distribution has an older glibc, [build from source](../README.md#getting-started) on that system.
 
 Before extracting the ZIP, use a current [GitHub CLI](https://cli.github.com/)
 to check its provenance. For example, for an Apple Silicon Mac running 0.2.0,

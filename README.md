@@ -59,9 +59,12 @@ for the additional notice and redistribution terms.
 
 ## Getting started
 
+For prebuilt CLI downloads, platform support and provenance checks, see
+[CLI releases](release/README.md).
+To build from source, follow the steps below.
+
 This project uses the standard [Rust][] toolchain. You will need Rust 1.70.0 or
-newer. On Debian or Ubuntu, install the native build dependencies with
-`sudo apt-get install pkg-config libfontconfig1-dev` before building.
+newer.
 
 Run the tests and build the CLI with these commands.
 
